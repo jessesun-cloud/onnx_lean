@@ -245,13 +245,257 @@ def _symbolic_shapes(gr):
 
 def _merged_shapes(gr):
     """Union of ORT symbolic dims and ONNX dims for the shape-consuming passes (see _merge_dims),
-    memoized per graph generation like the two inferences it combines."""
+    memoized per graph generation like the two inferences it combines. The graph's own declared
+    dims bind the slots inference is blind to (see _overlay_declared); with shape algebra on, the
+    merged map is then strengthened by the forward shape rules and by consumer-side constraints
+    (see _propagate_merged and _backward_seed)."""
     cache = getattr(gr, "_merged_cache", None)
     if cache is not None and cache[0] == getattr(gr, "_gen", 0):
         return cache[1]
-    sym = _merge_dims(_symbolic_shapes(gr), _onnx_dims(gr))
+    a = _symbolic_shapes(gr)
+    b = _onnx_dims(gr)
+    sym = _merge_dims(a, b)
+    _overlay_declared(gr, sym, a, b)
+    bound = set()
+    if _SA_STATE.get("on"):
+        for _ in range(4):
+            n0 = _int_count(sym)
+            _propagate_merged(gr, sym)
+            _backward_seed(gr, sym, bound)
+            if _int_count(sym) == n0:
+                break
+    gr._contract_bound = bound
     gr._merged_cache = (getattr(gr, "_gen", 0), sym)
     return sym
+
+
+def _int_count(sym):
+    return sum(1 for d in sym.values() if d for x in d if isinstance(x, int))
+
+
+def _declared_dims(gr):
+    """name -> dims from the graph's own declarations (value_info, inputs, outputs): an int for a
+    dim_value, the dim_param string for a symbolic dim, None for an undeclared dim."""
+    out = {}
+    g = getattr(gr, "g", None)
+    if g is None:
+        return out
+    for v in list(g.value_info) + list(g.input) + list(g.output):
+        tt = v.type.tensor_type
+        if not tt.HasField("shape"):
+            continue
+        dims = []
+        for d in tt.shape.dim:
+            if d.HasField("dim_value") and d.dim_value > 0:
+                dims.append(int(d.dim_value))
+            elif d.dim_param:
+                dims.append(d.dim_param)
+            else:
+                dims.append(None)
+        if dims and v.name not in out:
+            out[v.name] = dims
+    return out
+
+
+def _overlay_declared(gr, sym, a, b):
+    """Bind declared dims into the merged map, per dim, only where both inference sources are
+    blind (neither holds an int for that dim): a declaration is the graph's contract for exactly
+    the tensors inference cannot see (unknown-op outputs above all). Where inference does
+    resolve a dim it stays authoritative, so a stale annotation cannot override a resolved
+    shape. A tensor no source knows at all enters with its declared dims whole."""
+    dec = _declared_dims(gr)
+    for name, dd in dec.items():
+        cur = sym.get(name)
+        if cur is None:
+            if name not in a and name not in b:
+                sym[name] = list(dd)
+            continue
+        if len(cur) != len(dd):
+            continue
+        da = a.get(name) or []
+        db = b.get(name) or []
+        merged = list(cur)
+        for i in range(len(dd)):
+            if isinstance(merged[i], int):
+                continue
+            ia = da[i] if i < len(da) else None
+            ib = db[i] if i < len(db) else None
+            if isinstance(ia, int) or isinstance(ib, int):
+                continue
+            if dd[i] is not None:
+                merged[i] = dd[i]
+        sym[name] = merged
+    return sym
+
+
+def _propagate_merged(gr, sym):
+    """Run the shape-algebra forward rules over the merged map's concrete core: seed from every
+    all-int entry plus the initializers, pin what the rules derive, and write the pins back. A
+    pin that contradicts a merged int drops the tensor, as in _merge_dims."""
+    res = {}
+    for name, dims in sym.items():
+        if dims and all(isinstance(d, int) for d in dims):
+            res[name] = list(dims)
+    for name, t in getattr(gr, "init", {}).items():
+        ds = [int(d) for d in t.dims]
+        if ds and all(d > 0 for d in ds):
+            res.setdefault(name, ds)
+    if not res:
+        return
+    for _ in range(32):
+        if _sa_propagate(gr, res) == 0:
+            break
+    for name, dims in res.items():
+        if name in getattr(gr, "init", {}):
+            continue
+        cur = sym.get(name)
+        if cur is None:
+            sym[name] = list(dims)
+            continue
+        if len(cur) != len(dims):
+            continue
+        merged, ok = [], True
+        for x, y in zip(cur, dims):
+            if isinstance(x, int) and x != y:
+                ok = False
+                break
+            merged.append(x if isinstance(x, int) else y)
+        if ok:
+            sym[name] = merged
+        else:
+            sym.pop(name, None)
+
+
+def _bind_dim(sym, bound, name, i, val):
+    """Bind sym[name][i] to the positive int val. True when the map changed. A contradiction
+    drops the tensor (fail-closed, the _merge_dims discipline); a fresh bind records the tensor
+    in bound (its dim is consumer-proven, a graph contract)."""
+    cur = sym.get(name)
+    if cur is None or i < 0 or i >= len(cur):
+        return False
+    x = cur[i]
+    if isinstance(x, int):
+        if x != val:
+            sym.pop(name, None)
+            return True
+        return False
+    cur[i] = val
+    bound.add(name)
+    return True
+
+
+def _backward_seed(gr, sym, bound):
+    """Consumer-side constraints, unique solutions only, one sweep (the caller iterates to a
+    fixed point): a Conv/Gemm/MatMul weight fixes its input's channel dim; a Concat fixes a
+    lone unknown input from its output and its siblings; a broadcast join fixes the unknown
+    operand exactly where the known operand is 1; a Reshape fixes a lone unknown dim by
+    element count. Nothing is ever bound past an existing int except by dropping the tensor
+    on contradiction."""
+    init_dims = {}
+    for name, t in getattr(gr, "init", {}).items():
+        ds = [int(d) for d in t.dims]
+        if ds and all(d > 0 for d in ds):
+            init_dims[name] = ds
+
+    def dims_of(name):
+        d = sym.get(name)
+        return d if d is not None else init_dims.get(name)
+
+    changed = False
+    for n in gr.nodes:
+        if n.domain not in ("", "ai.onnx"):
+            continue
+        op = n.op_type
+        if op == "Conv" and len(n.input) >= 2:
+            w = dims_of(n.input[1])
+            cur = sym.get(n.input[0])
+            if w is not None and cur is not None and len(w) == len(cur) and len(w) >= 2:
+                groups = attr(n, "groups")
+                groups = 1 if groups is None else int(groups)
+                if groups > 0:
+                    changed |= _bind_dim(sym, bound, n.input[0], 1, int(w[1]) * groups)
+        elif op == "Gemm" and len(n.input) >= 2:
+            b = dims_of(n.input[1])
+            cur = sym.get(n.input[0])
+            if b is not None and cur is not None and len(cur) == 2 and len(b) == 2:
+                k = int(b[1]) if attr(n, "transB") else int(b[0])
+                changed |= _bind_dim(sym, bound, n.input[0], 1, k)
+        elif op == "MatMul" and len(n.input) == 2:
+            a, b = dims_of(n.input[0]), dims_of(n.input[1])
+            if a is not None and b is not None and len(a) == len(b) and len(a) >= 2:
+                if isinstance(b[-2], int):
+                    changed |= _bind_dim(sym, bound, n.input[0], len(a) - 1, int(b[-2]))
+                if isinstance(a[-1], int):
+                    changed |= _bind_dim(sym, bound, n.input[1], len(b) - 2, int(a[-1]))
+        elif op in ("Add", "Sub", "Mul", "Div") and len(n.input) == 2 and n.output:
+            out = sym.get(n.output[0])
+            a, b = dims_of(n.input[0]), dims_of(n.input[1])
+            if out is not None and a is not None and b is not None:
+                r = len(out)
+                for name, mine, other in ((n.input[0], a, b), (n.input[1], b, a)):
+                    cur = sym.get(name)
+                    if cur is None or len(cur) > r:
+                        continue
+                    off = r - len(cur)
+                    ooff = r - len(other)
+                    for i in range(len(cur)):
+                        if isinstance(cur[i], int):
+                            continue
+                        oi = out[off + i]
+                        oj = other[off + i - ooff] if off + i >= ooff else 1
+                        if isinstance(oi, int) and oj == 1:
+                            changed |= _bind_dim(sym, bound, name, i, int(oi))
+        elif op == "Concat" and len(n.input) >= 2 and n.output:
+            out = sym.get(n.output[0])
+            axis = attr(n, "axis")
+            if out is not None and axis is not None:
+                r = len(out)
+                ax = int(axis) + r if axis < 0 else int(axis)
+                if 0 <= ax < r:
+                    ins = [dims_of(i) for i in n.input]
+                    if all(d is not None and len(d) == r for d in ins):
+                        unknown = [k for k, d in enumerate(ins)
+                                   if not all(isinstance(x, int) for x in d)]
+                        if len(unknown) == 1:
+                            k = unknown[0]
+                            name = n.input[k]
+                            if sym.get(name) is not None:
+                                for i in range(r):
+                                    if i == ax or isinstance(ins[k][i], int):
+                                        continue
+                                    if isinstance(out[i], int) and all(
+                                            ins[j][i] == out[i]
+                                            for j in range(len(ins)) if j != k):
+                                        changed |= _bind_dim(sym, bound, name, i, int(out[i]))
+                                if isinstance(out[ax], int) and all(
+                                        isinstance(ins[j][ax], int)
+                                        for j in range(len(ins)) if j != k):
+                                    v = int(out[ax]) - sum(int(ins[j][ax])
+                                                           for j in range(len(ins)) if j != k)
+                                    if v > 0:
+                                        changed |= _bind_dim(sym, bound, name, ax, v)
+        elif op == "Reshape" and len(n.input) == 2 and n.output:
+            a = dims_of(n.input[0])
+            o = sym.get(n.output[0])
+            for src_name, other in ((n.input[0], o), (n.output[0], a)):
+                cur = sym.get(src_name)
+                if cur is None or other is None:
+                    continue
+                if not all(isinstance(x, int) and x > 0 for x in other):
+                    continue
+                holes = [i for i, x in enumerate(cur) if not isinstance(x, int)]
+                if len(holes) != 1:
+                    continue
+                total = 1
+                for x in other:
+                    total *= x
+                known = 1
+                for x in cur:
+                    if isinstance(x, int):
+                        known *= x
+                if known > 0 and total % known == 0 and total // known > 0:
+                    changed |= _bind_dim(sym, bound, src_name, holes[0], total // known)
+    return changed
 
 def _onnx_dims(gr):
     """tensor name -> dims from ONNX type inference (int for a concrete dim, None for a dynamic one).

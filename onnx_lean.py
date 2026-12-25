@@ -2518,6 +2518,7 @@ def fold_static_gather(gr):
         return []
     protected = _fold_protected(gr)
     tainted = _plugin_tainted(gr)  # plugin / unknown-op outputs: their shapes are not known to ONNX Runtime either
+    declared = _declared_static_names(gr)  # declared in full, or consumer-proven: a graph contract, foldable
     drop, sites = set(), []
     for n in list(gr.nodes):
         if n.op_type != "Gather" or n.domain not in ("", "ai.onnx") or len(n.input) != 2 or len(n.output) != 1 \
@@ -2528,7 +2529,7 @@ def fold_static_gather(gr):
             continue
         dims = sym.get(d.input[0])
         idx = gr.value(n.input[1])
-        if dims is None or idx is None or d.input[0] in tainted:
+        if dims is None or idx is None or (d.input[0] in tainted and d.input[0] not in declared and d.input[0] not in _contract_bound(gr)):
             continue
         rank = len(dims)
         start, end = attr(d, "start"), attr(d, "end")
@@ -2551,7 +2552,7 @@ def fold_static_gather(gr):
     # Shape(x) whose dims are all static ints: the whole shape vector is a constant (feeds Expand / Slice downstream)
     for n in list(gr.nodes):
         if n.op_type != "Shape" or n.domain not in ("", "ai.onnx") or len(n.input) != 1 or len(n.output) != 1 \
-                or n.output[0] in protected or id(n) in drop or n.input[0] in tainted:
+                or n.output[0] in protected or id(n) in drop or (n.input[0] in tainted and n.input[0] not in declared and n.input[0] not in _contract_bound(gr)):
             continue
         dims = sym.get(n.input[0])
         if not dims or not all(isinstance(x, int) for x in dims):
@@ -2574,7 +2575,7 @@ def fold_static_gather(gr):
             continue
         d = gr.prod.get(n.input[0])
         if d is None or d.op_type != "Shape" or d.domain not in ("", "ai.onnx") or len(d.input) != 1 \
-                or id(n) in drop or d.input[0] in tainted:
+                or id(n) in drop or (d.input[0] in tainted and d.input[0] not in declared and d.input[0] not in _contract_bound(gr)):
             continue
         dims = sym.get(d.input[0])
         starts, ends = gr.value(n.input[1]), gr.value(n.input[2])
@@ -3065,6 +3066,7 @@ def fold_shape_reshape(gr):
     Default on (--no-fold-shape-reshape disables). Returns sites."""
     protected = _fold_protected(gr)
     tainted = _plugin_tainted(gr)
+    declared = _declared_static_names(gr)
     if _fsr_needs_sym(gr, protected, tainted):
         sym = _merged_shapes(gr)
         if not sym:
@@ -3090,7 +3092,7 @@ def fold_shape_reshape(gr):
             if sl is None or sl.op_type != "Slice" or sl.domain not in ("", "ai.onnx") or len(sl.input) < 3:
                 ok = False; break
             sh = gr.prod.get(sl.input[0])
-            if sh is None or sh.op_type != "Shape" or sh.domain not in ("", "ai.onnx") or sh.input[0] in tainted:
+            if sh is None or sh.op_type != "Shape" or sh.domain not in ("", "ai.onnx") or (sh.input[0] in tainted and sh.input[0] not in declared and sh.input[0] not in _contract_bound(gr)):
                 ok = False; break
             dims = sym.get(sh.input[0])
             st, en = gr.value(sl.input[1]), gr.value(sl.input[2])
@@ -4599,6 +4601,28 @@ def _subgraph_outputs(gr):
 
 
 
+
+
+def _declared_static_names(gr):
+    """Tensors whose shape the graph itself declares in full (every dim a positive dim_value)
+    across value_info / inputs / outputs. For an unknown-op output the declaration is the only
+    shape contract there is; inference echoes it verbatim when present."""
+    out = set()
+    for v in list(gr.g.value_info) + list(gr.g.input) + list(gr.g.output):
+        tt = v.type.tensor_type
+        if not tt.HasField("shape"):
+            continue
+        ds = list(tt.shape.dim)
+        if ds and all(d.HasField("dim_value") and d.dim_value > 0 for d in ds):
+            out.add(v.name)
+    return out
+
+
+def _contract_bound(gr):
+    """Tensors with at least one dim bound by a consumer-side proof in the merged shape map
+    (see onnx_shape._backward_seed): for an unknown-op output such a dim is a graph contract,
+    not an inference guess."""
+    return getattr(gr, "_contract_bound", set()) or set()
 
 
 def _plugin_tainted(gr):
