@@ -3042,20 +3042,128 @@ def _fsr_needs_sym(gr, protected, tainted):
         if r.op_type != "Reshape" or r.domain not in ("", "ai.onnx") or len(r.input) != 2 or len(r.output) != 1 \
                 or r.output[0] in protected or attr(r, "allowzero"):
             continue
-        c = gr.prod.get(r.input[1])
+        c = _fsr_target_concat(gr, r.input[1])
         if c is None or c.op_type != "Concat" or attr(c, "axis") not in (0, -1) or c.output[0] in protected:
             continue
         for t in c.input:
             if gr.value(t) is not None:
                 continue
-            sl = gr.prod.get(t)
-            if sl is None or sl.op_type != "Slice" or sl.domain not in ("", "ai.onnx") or len(sl.input) < 3:
+            uw = _fsr_unwrap(gr, t)
+            if uw is None or uw[0] not in ("slice", "slice_scaled"):
                 continue
-            sh = gr.prod.get(sl.input[0])
-            if sh is not None and sh.op_type == "Shape" and sh.domain in ("", "ai.onnx") and sh.input \
+            sl = uw[1][0] if uw[0] == "slice_scaled" else uw[1]
+            sh = _fsr_shape_of(gr, sl)
+            if sh is not None and sh.input \
                     and sh.input[0] not in tainted:
                 return True
     return False
+
+
+
+def _fsr_target_concat(gr, t):
+    """Producer of a Reshape target, seeing through Cast wrappers (a
+    TF-converted target often arrives as Cast(Concat(...))). Returns the
+    first non-Cast producer node or None."""
+    c = gr.prod.get(t)
+    hops = 0
+    while c is not None and c.op_type == "Cast" and c.domain in ("", "ai.onnx") \
+            and len(c.input) == 1 and len(c.output) == 1 and hops < 4:
+        c = gr.prod.get(c.input[0])
+        hops += 1
+    return c
+
+
+def _fsr_shape_of(gr, sl):
+    """The Shape node feeding a Slice, seeing through Cast wrappers
+    (TF converters emit Shape -> Cast(float) -> Slice). Returns the
+    Shape node or None."""
+    if not sl.input:
+        return None
+    n = gr.prod.get(sl.input[0])
+    hops = 0
+    while n is not None and n.op_type == "Cast" and n.domain in ("", "ai.onnx") \
+            and len(n.input) == 1 and len(n.output) == 1 and hops < 4:
+        n = gr.prod.get(n.input[0])
+        hops += 1
+    if n is not None and n.op_type == "Shape" and n.domain in ("", "ai.onnx") and len(n.input) == 1:
+        return n
+    return None
+
+
+def _fsr_unwrap(gr, t):
+    """Resolve a fold_shape_reshape Concat input through value-preserving
+    wrappers. Returns ("slice", node) when the input is computed by a
+    Slice under any stack of Unsqueeze / Squeeze / Cast wrappers,
+    ("const", flat int list) when it is a constant under Unsqueeze /
+    Squeeze wrappers only, else None (fail-closed). The wrappers never
+    change WHICH dim of the Shape vector the Slice selects: Unsqueeze
+    and Squeeze only add or remove size-1 axes on a 1-element vector,
+    and Cast only changes dtype; the pass reads the selected dims from
+    _merged_shapes, never the wrapped value, and writes -1 for a
+    dynamic dim, so a Cast in the stack cannot corrupt the result. A
+    constant under a Cast is refused (its value would be read after
+    the dtype change)."""
+    cur, cast_seen = t, False
+    for _ in range(8):
+        v = gr.value(cur)
+        if v is not None:
+            if cast_seen:
+                return None
+            return ("const", [int(x) for x in np.asarray(v).reshape(-1)])
+        n = gr.prod.get(cur)
+        if n is None or n.domain not in ("", "ai.onnx") or len(n.output) != 1:
+            return None
+        if n.op_type == "Slice":
+            if len(n.input) >= 3:
+                return ("slice", n)
+            if len(n.input) == 1 and attr(n, "starts") is not None and attr(n, "ends") is not None:
+                return ("slice", n)
+            return None
+        if n.op_type == "Cast":
+            if len(n.input) != 1:
+                return None
+            cast_seen = True
+            cur = n.input[0]
+            continue
+        if n.op_type == "Unsqueeze":
+            axes, _a = _unsqueeze_axes(gr, n)
+            if axes is None or len(axes) != 1 or len(n.input) != 1:
+                return None
+            cur = n.input[0]
+            continue
+        if n.op_type == "Squeeze":
+            axes = attr(n, "axes")
+            if axes is None and len(n.input) > 1 and n.input[1]:
+                av = gr.value(n.input[1])
+                axes = None if av is None else [int(x) for x in np.asarray(av).reshape(-1)]
+            elif axes is not None:
+                axes = [int(x) for x in (axes if isinstance(axes, (list, tuple)) else [axes])]
+            if axes is None or len(axes) != 1 or len(n.input) < 1:
+                return None
+            cur = n.input[0]
+            continue
+        if n.op_type == "Mul":
+            if len(n.input) != 2:
+                return None
+            for _i in (0, 1):
+                _kv = gr.value(n.input[_i])
+                if _kv is None:
+                    continue
+                _ka = np.asarray(_kv).reshape(-1)
+                if _ka.size != 1:
+                    continue
+                try:
+                    _kf = float(_ka[0])
+                except Exception:
+                    continue
+                if _kf == int(_kf) and _kf > 0:
+                    _sub = _fsr_unwrap(gr, n.input[1 - _i])
+                    if _sub is not None and _sub[0] == "slice":
+                        return ("slice_scaled", (_sub[1], int(_kf)))
+            return None
+        return None
+    return None
+
 
 
 def fold_shape_reshape(gr):
@@ -3078,7 +3186,7 @@ def fold_shape_reshape(gr):
         if r.op_type != "Reshape" or r.domain not in ("", "ai.onnx") or len(r.input) != 2 or len(r.output) != 1 \
                 or r.output[0] in protected or attr(r, "allowzero"):
             continue
-        c = gr.prod.get(r.input[1])
+        c = _fsr_target_concat(gr, r.input[1])
         if c is None or c.op_type != "Concat" or attr(c, "axis") not in (0, -1) or c.output[0] in protected:
             continue
         target, dyn, ok = [], 0, True
@@ -3088,27 +3196,44 @@ def fold_shape_reshape(gr):
                 if np.asarray(v).ndim != 1:
                     ok = False; break
                 target.extend(int(x) for x in np.asarray(v).reshape(-1)); continue
-            sl = gr.prod.get(t)
-            if sl is None or sl.op_type != "Slice" or sl.domain not in ("", "ai.onnx") or len(sl.input) < 3:
+            uw = _fsr_unwrap(gr, t)
+            if uw is None:
                 ok = False; break
-            sh = gr.prod.get(sl.input[0])
+            if uw[0] == "const":
+                target.extend(int(x) for x in uw[1]); continue
+            scale = 1
+            if uw[0] == "slice_scaled":
+                sl, scale = uw[1]
+            else:
+                sl = uw[1]
+            sh = _fsr_shape_of(gr, sl)
             if sh is None or sh.op_type != "Shape" or sh.domain not in ("", "ai.onnx") or (sh.input[0] in tainted and sh.input[0] not in declared and sh.input[0] not in _contract_bound(gr)):
                 ok = False; break
             dims = sym.get(sh.input[0])
-            st, en = gr.value(sl.input[1]), gr.value(sl.input[2])
-            axes = gr.value(sl.input[3]) if len(sl.input) > 3 and sl.input[3] else None
-            steps = gr.value(sl.input[4]) if len(sl.input) > 4 and sl.input[4] else None
+            if len(sl.input) > 2:
+                st, en = gr.value(sl.input[1]), gr.value(sl.input[2])
+                axes = gr.value(sl.input[3]) if len(sl.input) > 3 and sl.input[3] else None
+                steps = gr.value(sl.input[4]) if len(sl.input) > 4 and sl.input[4] else None
+            else:
+                _ast, _aen, _aax = attr(sl, "starts"), attr(sl, "ends"), attr(sl, "axes")
+                if _ast is None or _aen is None:
+                    ok = False; break
+                st = np.asarray(list(_ast), dtype=np.int64); en = np.asarray(list(_aen), dtype=np.int64)
+                axes = np.asarray(list(_aax), dtype=np.int64) if _aax is not None else None
+                steps = None
             if dims is None or st is None or en is None or (axes is not None and list(np.asarray(axes).reshape(-1)) not in ([0], [-1])) \
                     or (steps is not None and list(np.asarray(steps).reshape(-1)) != [1]):
                 ok = False; break
             rank = len(dims)
             a = int(np.asarray(st).reshape(-1)[0]); b = int(np.asarray(en).reshape(-1)[0])
             a = min(max(a + rank if a < 0 else a, 0), rank); b = min(max(b + rank if b < 0 else b, 0), rank)
+            if scale != 1 and b - a != 1:
+                ok = False; break
             for d in dims[a:b]:
                 if isinstance(d, int):
                     if d <= 0:
                         ok = False; break
-                    target.append(d)
+                    target.append(d * scale)
                 else:
                     dyn += 1; target.append(-1)
             if not ok:
