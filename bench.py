@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # bench.py - reproduce the four-tool comparison in README.md ("Measured comparison").
 #
-# Downloads the 30 ONNX model-zoo graphs from their original URLs (size-checked),
+# Downloads the 60 ONNX model-zoo graphs from their original URLs (size-checked),
 # runs each tool with its default settings, and reports, per model x tool:
 # exit code, wall seconds, output node count, output bytes (whole output dir),
 # and the ONNX Runtime max-abs-diff of the output vs the source on ONE shared,
@@ -18,12 +18,11 @@
 #
 # Node counts include nodes inside subgraphs (If/Loop bodies), recursively.
 # Node counts and ORT diffs are deterministic; wall times are not part of the
-# comparison. The published table was measured with default settings;
-# enabling the opt-in --const-eval / --shape-algebra passes changes no node
-# count on these 30 graphs (verified).
+# comparison. The published table was measured with onnx_lean 0.1.0 at its
+# default settings (const-eval and shape algebra are on by default there).
 #
 # Usage:  python3 bench.py [--tools lean,sim,slim,poly] [--work DIR]
-# Models and outputs land under <work>/ (default ./bench_work, ~3 GB of models).
+# Models and outputs land under <work>/ (default ./bench_work, ~12 GB of models).
 import argparse, json, os, subprocess, sys, time
 from multiprocessing import Pool
 
@@ -62,6 +61,36 @@ MODELS = [
  ("arcfaceresnet100-11-int8", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/arcface/model/arcfaceresnet100-11-int8.onnx", 65764892),
  ("caffenet-12-int8", "https://github.com/onnx/models/raw/main/validated/vision/classification/caffenet/model/caffenet-12-int8.onnx", 60984071),
  ("rcnn-ilsvrc13-3", "https://github.com/onnx/models/raw/main/validated/vision/classification/rcnn_ilsvrc13/model/rcnn-ilsvrc13-3.onnx", 230753133),
+ ("bertsquad-8", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/bert-squad/model/bertsquad-8.onnx", 435882893),
+ ("bertsquad-10", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/bert-squad/model/bertsquad-10.onnx", 435852734),
+ ("bertsquad-12", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/bert-squad/model/bertsquad-12.onnx", 435852736),
+ ("bertsquad-12-int8", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/bert-squad/model/bertsquad-12-int8.onnx", 124565601),
+ ("bidaf-9", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/bidirectional_attention_flow/model/bidaf-9.onnx", 43522228),
+ ("bidaf-11-int8", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/bidirectional_attention_flow/model/bidaf-11-int8.onnx", 12452924),
+ ("gpt2-10", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/gpt-2/model/gpt2-10.onnx", 548227537),
+ ("gpt2-lm-head-10", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/gpt-2/model/gpt2-lm-head-10.onnx", 664871060),
+ ("gpt2-lm-head-bs-12", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/gpt2-bs/model/gpt2-lm-head-bs-12.onnx", 664855867),
+ ("roberta-base-11", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/roberta/model/roberta-base-11.onnx", 498649858),
+ ("roberta-sequence-classification-9", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/roberta/model/roberta-sequence-classification-9.onnx", 498658080),
+ ("t5-decoder-with-lm-head-12", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/t5/model/t5-decoder-with-lm-head-12.onnx", 650564941),
+ ("t5-encoder-12", "https://github.com/onnx/models/raw/main/validated/text/machine_comprehension/t5/model/t5-encoder-12.onnx", 438549611),
+ ("age_googlenet", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/age_gender/models/age_googlenet.onnx", 23960165),
+ ("gender_googlenet", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/age_gender/models/gender_googlenet.onnx", 23935566),
+ ("arcfaceresnet100-8", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/arcface/model/arcfaceresnet100-8.onnx", 261036388),
+ ("emotion-ferplus-2", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-2.onnx", 35041945),
+ ("emotion-ferplus-7", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-7.onnx", 35040571),
+ ("version-RFB-320", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/ultraface/models/version-RFB-320.onnx", 1270727),
+ ("version-RFB-640", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/ultraface/models/version-RFB-640.onnx", 1588012),
+ ("vgg_ilsvrc_16_age_chalearn_iccv2015", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/age_gender/models/vgg_ilsvrc_16_age_chalearn_iccv2015.onnx", 538703700),
+ ("vgg_ilsvrc_16_age_imdb_wiki", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/age_gender/models/vgg_ilsvrc_16_age_imdb_wiki.onnx", 538703692),
+ ("emotion-ferplus-8", "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-8.onnx", 35040571),
+ ("bvlcalexnet-12-int8", "https://github.com/onnx/models/raw/main/validated/vision/classification/alexnet/model/bvlcalexnet-12-int8.onnx", 60984008),
+ ("bvlcalexnet-12-qdq", "https://github.com/onnx/models/raw/main/validated/vision/classification/alexnet/model/bvlcalexnet-12-qdq.onnx", 61009072),
+ ("caffenet-12-qdq", "https://github.com/onnx/models/raw/main/validated/vision/classification/caffenet/model/caffenet-12-qdq.onnx", 61009797),
+ ("caffenet-12", "https://github.com/onnx/models/raw/main/validated/vision/classification/caffenet/model/caffenet-12.onnx", 243863798),
+ ("densenet-12-int8", "https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-12-int8.onnx", 8901304),
+ ("densenet-3", "https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-3.onnx", 32718955),
+ ("efficientnet-lite4-11-int8", "https://github.com/onnx/models/raw/main/validated/vision/classification/efficientnet-lite4/model/efficientnet-lite4-11-int8.onnx", 13585963),
 ]
 
 WORK = os.environ.get("BENCH_WORK", os.path.join(HERE, "bench_work"))
@@ -260,8 +289,8 @@ def main():
         on = sum(r[tool]["nodes"] for r in ok)
         sb = sum(r["src_bytes"] for r in ok)
         ob = sum(r[tool]["bytes"] for r in ok)
-        print("%s: ok %d/30, fail %s, nodes %d -> %d, bytes %d -> %d" %
-              (tool, len(ok), fails, sn, on, sb, ob), flush=True)
+        print("%s: ok %d/%d, fail %s, nodes %d -> %d, bytes %d -> %d" %
+              (tool, len(ok), len(MODELS), fails, sn, on, sb, ob), flush=True)
     for i, a in enumerate(TOOLS):
         for b in TOOLS[i + 1:]:
             both = [r for r in rows if "error" not in r and isinstance(r[a]["nodes"], int) and isinstance(r[b]["nodes"], int)]

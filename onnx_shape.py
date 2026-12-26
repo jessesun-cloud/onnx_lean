@@ -25,6 +25,8 @@ import onnx
 from onnx import TensorProto as TP
 from onnx import helper, numpy_helper
 
+__version__ = "0.1.0"
+
 SSI_TIME_LIMIT = 150
 SSI_SLOW_FAIL = 20
 INFER_INLINE_BYTES = 1 << 16

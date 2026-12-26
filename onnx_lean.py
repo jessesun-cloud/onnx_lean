@@ -116,6 +116,8 @@ from onnx_shape import (
 from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
 
+__version__ = "0.1.0"
+
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
 ONNX_TYPE = {TP.FLOAT: "FLOAT", TP.FLOAT16: "HALF"}
@@ -883,58 +885,6 @@ def drop_feature_casts(gr, min_elems):
     return removed, skipped
 
 
-def fp16_image_input(gr, name):
-    """Make graph input `name` FLOAT16 and drop the FLOAT->HALF Cast(s) it feeds, so the caller writes FP16 images
-    straight into the engine (no FP32 copy, no in-engine cast). Every path from the input may pass through layout
-    ops (Reshape/Transpose/...) but must end in a FLOAT->HALF cast (ONNX Cast or a plugin cast
-    plugin); anything else prints a note and leaves the graph unchanged."""
-    if name not in gr.graph_inputs:
-        print("fp16-image-input: no %r input, skipped" % name)
-        return 0
-    inp = gr.vi[name]
-    if inp.type.tensor_type.elem_type == TP.FLOAT16:
-        return 0
-    if inp.type.tensor_type.elem_type != TP.FLOAT:
-        print("NOTE fp16-image-input: %r is not FLOAT, skipped" % name)
-        return 0
-    casts, others, layout_tensors, stack = [], [], [], [name]
-    while stack:
-        t = stack.pop()
-        for n in gr.cons.get(t, []):
-            if n.op_type in LAYOUT_OPS and n.input[0] == t:
-                layout_tensors.append(n.output[0])
-                stack.append(n.output[0])
-            elif cast_types(gr, n) == ("FLOAT", "HALF") and n.input[0] == t:  # ONNX Cast or the cast plugin
-                casts.append(n)
-            else:
-                others.append(n)
-    if not casts:
-        # FP32 graph without a FLOAT->HALF cast on the input: feed FP16 and widen it back right at the input.
-        if not others:
-            print("NOTE fp16-image-input: %r has no consumers, skipped" % name)
-            return 0
-        widened = name + "_fp32"
-        for n in list(gr.cons[name]):
-            for k, i in enumerate(n.input):
-                if i == name:
-                    n.input[k] = widened
-        gr.nodes.insert(0, helper.make_node("Cast", [name], [widened], name=name + "_fp16_to_fp32", to=TP.FLOAT))
-        inp.type.tensor_type.elem_type = TP.FLOAT16
-        gr.reindex()
-        return 0
-    if others:
-        n = others[0]
-        print("NOTE fp16-image-input: %r reaches %s %s, not a FLOAT->HALF Cast, skipped" % (name, n.op_type, n.name))
-        return 0
-    for c in casts:
-        gr.replace_uses(c.output[0], c.input[0])
-        gr.nodes.remove(c)
-    for t in [name] + layout_tensors:
-        v = gr.vi.get(t)
-        if v is not None:
-            v.type.tensor_type.elem_type = TP.FLOAT16
-    gr.reindex()
-    return len(casts)
 
 
 EXACT_OPS = LAYOUT_OPS | {"Concat", "Slice", "Split"}
@@ -4568,6 +4518,25 @@ def _fold_standard_batch(gr, first=True):
             return None if gr.lazy else _fold_standard_batch(gr, first)
         del sub.graph.output[:]
         bad = [o for o in roots if not types.get(o)]
+        if (bad or any(id(n) in ref_ids for n in fold)) and \
+                any(n.op_type == "Resize" for n in fold):
+            # The reference evaluator runs Resize in pure Python and
+            # its interpolation is pathologically slow even at moderate
+            # sizes (measured: an identity Resize on [1,768,24,24]
+            # never returns). Drop Resize nodes and their fold-set
+            # descendants; their ancestors become roots, and the rest
+            # of the batch still folds.
+            dropped = {o for n in fold if n.op_type == "Resize" for o in n.output if o}
+            for n in fold:
+                if any(i in dropped for i in n.input) or any(o in dropped for o in n.output):
+                    dropped.update(n.output)
+            gr.fold_skipped.update(o for o in dropped if o)
+            gr.stats["reference fold: Resize nodes kept unfolded"] += 1
+            fold = [n for n in fold if not any(o in dropped for o in n.output)]
+            fold_out = {o for n in fold for o in n.output}
+            if not fold:
+                return []
+            continue
         if not bad:
             break
         # The reference evaluator returns typed results, so no element type is needed up front
@@ -6577,14 +6546,10 @@ def _const_residue(g):
 
 def _parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="onnx_lean " + __version__)
+    ap.description = "onnx_lean " + __version__ + (" -- " + ap.description if ap.description else "")
     ap.add_argument("src")
-    ap.add_argument("dst")
-    ap.add_argument("--fp16-image-input", nargs="?", const="images", metavar="INPUT",
-                    help="alias of --fp16-input: make INPUT (default 'images') FLOAT16 and drop its FLOAT->HALF cast; "
-                         "the caller then feeds FP16 images")
-    ap.add_argument("--fp16-input", action="append", default=[], metavar="NAME",
-                    help="make graph input NAME FLOAT16 and drop its FLOAT->HALF cast; repeatable, and each value may "
-                         "be a comma-separated list")
+    ap.add_argument("dst", nargs="?", default=None, help="output path (default: SRC with .lean inserted before the extension)")
     ap.add_argument("--drop-feature-casts", action="store_true")
     ap.add_argument("--fold-attn-mask", action="store_true")
     ap.add_argument("--matmul-to-conv", action="store_true",
@@ -6621,20 +6586,11 @@ def _parse_args():
                     help="fake-quantize TENSOR per channel (last axis) with amax from a .npy (accuracy experiments)")
     ap.add_argument("--shape-algebra", action="store_true",
                     help="candidate: enrich shapefold's concrete-shape map by evaluating shape tensors and propagating shapes through shape-deterministic ops (exact integer algebra, fail-closed)")
-    ap.add_argument("--shapefold", action="store_true",
-                    help="replace Shape(x) of a fully concrete x by an int64 initializer, then fold the chain it feeds "
-                         "(default on via --fold-shape; --no-fold-shape disables; see shapefold())")
     ap.add_argument("--fold-shape", action="store_true",
                     help="preset: --shapefold --rangefold (now the default; kept so existing command lines still parse); the "
                          "dedup of the initializers those folds create runs to a fixpoint inside the invocation")
     ap.add_argument("--no-fold-shape", action="store_true",
                     help="skip the --fold-shape preset (no Shape->initializer materialisation, no Range fold); default on")
-    ap.add_argument("--rangefold", action="store_true",
-                    help="fold constant integer Range nodes: runs the Shape materialisation under every flag set and "
-                         "leaves the --shapefold large-tensor guard unarmed; Range fences: int32/int64 only, delta != 0, "
-                         "<= %d elements / %d bytes, output name unique and not a graph output "
-                         "(default on via --fold-shape; --no-fold-shape disables; see _range_fence())"
-                         % (RANGE_MAX_ELEMS, RANGE_MAX_BYTES))
     ap.add_argument("--arith-identities", action="store_true",
                     help="accepted for compatibility; arith identities are on by default (see --no-arith-identities)")
     ap.add_argument("--no-arith-identities", action="store_true",
@@ -6738,6 +6694,21 @@ def _parse_args():
     ap.add_argument("--force-lazy-extdata", action="store_true",
                     help="keep external tensor data on disk regardless of size (the default engages it automatically "
                          "when the estimated inlined size exceeds %d bytes)" % LAZY_THRESHOLD_BYTES)
+    ap.add_argument("--no-castelim", action="store_true", help="disable the castelim pass (default on)")
+    ap.add_argument("--no-drop-feature-casts", action="store_true", help="disable drop-feature-casts (default on)")
+    ap.add_argument("--no-fold-attn-mask", action="store_true", help="disable fold-attn-mask (default on)")
+    ap.add_argument("--no-affine-before-transpose", action="store_true", help="disable affine-before-transpose (default on)")
+    ap.add_argument("--no-split-osa-concat", action="store_true", help="disable split-osa-concat (default on)")
+    ap.add_argument("--no-slices-to-split", action="store_true", help="disable slices-to-split (default on)")
+    ap.add_argument("--no-fold-pad-into-conv", action="store_true", help="disable fold-pad-into-conv (default on)")
+    ap.add_argument("--no-constelim", action="store_true", help="disable constelim (default on)")
+    ap.add_argument("--no-const-eval", action="store_true", help="disable constant evaluation (default on)")
+    ap.add_argument("--no-shape-algebra", action="store_true", help="disable shape algebra (default on)")
+    ap.add_argument("--disable", action="append", default=[], metavar="NAME[,NAME...]",
+                    help="disable passes by name (the --no-* switches without the prefix), comma-separated, repeatable; e.g. --disable static-gather,fold-conv-mul")
+    for _a in ap._actions:
+        if _a.option_strings and _a.option_strings[0].startswith("--no-"):
+            _a.help = argparse.SUPPRESS
     args = ap.parse_args()
     return args
 
@@ -6745,10 +6716,35 @@ def _parse_args():
 def _normalize_args(args):
     # --const-eval is the single const-eval switch (owner ruling 2026-12-24:
     # --const-eval-v2 removed; it had been a merged alias since 2026-12-19).
+    if args.dst is None:
+        _root, _ext = os.path.splitext(args.src)
+        args.dst = _root + ".lean" + (_ext or ".onnx")
+        print("output: %s (default name)" % args.dst)
+    for _d in args.disable:
+        for _nm in _d.split(","):
+            _nm = _nm.strip()
+            if not _nm:
+                continue
+            _attr = "no_" + _nm.replace("-", "_")
+            if not hasattr(args, _attr):
+                raise SystemExit("--disable: no such pass switch: %s" % _nm)
+            setattr(args, _attr, True)
+    # default-on (owner ruling 2026-12-25): the formerly opt-in passes run unless
+    # their --no-* opt-out (or --disable) says otherwise; the legacy opt-in flags
+    # still parse but are no-ops.
+    args.castelim = not args.no_castelim
+    args.drop_feature_casts = not args.no_drop_feature_casts
+    args.fold_attn_mask = not args.no_fold_attn_mask
+    args.affine_before_transpose = not args.no_affine_before_transpose
+    args.split_osa_concat = not args.no_split_osa_concat
+    args.slices_to_split = not args.no_slices_to_split
+    args.fold_pad_into_conv = not args.no_fold_pad_into_conv
+    args.constelim = not args.no_constelim
+    args.const_eval = not args.no_const_eval
+    args.shape_algebra = not args.no_shape_algebra
     if args.shape_algebra:
         _SA_STATE["on"] = True
-    if not args.no_fold_shape:  # default on: the --fold-shape preset
-        args.shapefold = args.rangefold = True
+    args.shapefold = args.rangefold = not args.no_fold_shape  # the merged --fold-shape switch (default on)
 
 
 
@@ -6799,14 +6795,6 @@ def _run_early_passes(gr, args):
     else:
         print("no-op casts: removed %d cast nodes" % drop_noop_casts(gr))
     print("fold-batchnorm: folded %d BatchNormalization nodes" % (0 if args.no_fold_batchnorm else fold_batchnorm(gr)))
-    fp16_targets = []
-    for v in ([args.fp16_image_input] if args.fp16_image_input else []) + args.fp16_input:
-        for nm in v.split(","):
-            nm = nm.strip()
-            if nm and nm not in fp16_targets:
-                fp16_targets.append(nm)
-    for nm in fp16_targets:
-        print("fp16-image-input: %s is FLOAT16, removed %d casts (0: FP16 input widened by an inserted Cast)" % (nm, fp16_image_input(gr, nm)))
     if args.drop_feature_casts:
         removed, skipped = drop_feature_casts(gr, args.min_cast_elems)
         print("drop-feature-casts: removed %d cast nodes, skipped %d" % (removed, len(skipped)))
@@ -7029,14 +7017,84 @@ def _save_and_check(gr, args, lazy):
     print("wrote", args.dst)
 
 
+
+_PASS_ROWS = {}
+_PASS_WRAP_NAMES = ("castelim_pass", "drop_noop_casts", "fold_batchnorm", "drop_feature_casts",
+                    "fold_attn_mask", "matmul_to_conv", "transpose_through_unary", "concat_through_unsqueeze",
+                    "broadcast_concat", "affine_before_transpose", "project_points_direct",
+                    "rescale_projection_gemms", "drop_identity", "expand_to_matmul", "split_osa_concat",
+                    "cse_layout", "cse_generic", "eliminate_nops", "eliminate_dead", "eliminate_dropout",
+                    "add_sub_zero", "fold_cast_roundtrip", "fold_transpose_sandwich", "softmax_last_axis",
+                    "fold_shape_reshape", "merge_sibling_slices", "fold_softmax_consumer", "fold_static_gather",
+                    "drop_relu_before_clip", "constants_to_initializers", "merge_parallel_matmul",
+                    "matmul_add_to_gemm", "fold_reshape_zero_copy", "nop_concat_expand_pad", "merge_slices",
+                    "slices_to_split", "fold_pad_into_conv", "transpose_to_reshape", "collapse_layout_chains",
+                    "collapse_unsqueeze_chains", "collapse_reshapes", "collapse_transposes", "fold_conv_mul",
+                    "fold_conv_add", "shapefold", "fold_scalar_mul_into_weight", "upsample_to_resize",
+                    "pow_to_square", "fold_training_batchnorm", "fold_constants", "fold_static_if",
+                    "compose_reshapes", "arith_identities", "fold_static_slice", "fold_conv_bn",
+                    "dedup_initializers", "unique_node_names")
+
+def _install_pass_counters():
+    g = globals()
+    for name in _PASS_WRAP_NAMES:
+        fn = g.get(name)
+        if not callable(fn):
+            continue
+        def make(fn, name):
+            def wrapped(*a, **kw):
+                try:
+                    n_in = len(a[0].nodes)
+                except Exception:
+                    return fn(*a, **kw)
+                r = fn(*a, **kw)
+                try:
+                    n_out = len(a[0].nodes)
+                except Exception:
+                    n_out = n_in
+                row = _PASS_ROWS.setdefault(name, [n_in, n_out, 0])
+                row[1] = n_out
+                row[2] += 1
+                return r
+            return wrapped
+        g[name] = make(fn, name)
+
+def _fmt_bytes(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if abs(n) < 1024 or unit == "GiB":
+            return "%s %s" % (("%.1f" % n) if unit != "B" else str(n), unit)
+        n = n / 1024.0
+
+def _file_total(path):
+    total = os.path.getsize(path)
+    for extra in (path + ".data",):
+        if os.path.exists(extra):
+            total += os.path.getsize(extra)
+    import glob as _glob
+    for extra in _glob.glob(path + ".extdata*"):
+        total += os.path.getsize(extra)
+    return total
+
+def _print_summary(args, before, after):
+    print("== lean summary ==")
+    print("%-28s %10s %10s %8s %6s" % ("pass", "nodes_in", "nodes_out", "delta", "calls"))
+    for name, (n_in, n_out, calls) in _PASS_ROWS.items():
+        print("%-28s %10d %10d %+8d %6d" % (name, n_in, n_out, n_out - n_in, calls))
+    print("%-28s %10d %10d %+8d" % ("TOTAL", before, after, after - before))
+    print("input : %s (%s)" % (args.src, _fmt_bytes(_file_total(args.src))))
+    print("output: %s (%s)" % (args.dst, _fmt_bytes(_file_total(args.dst))))
+
 def main():
     args = _parse_args()
     _normalize_args(args)
+    _install_pass_counters()
     gr, lazy, before = _load_graph(args)
     mm2conv_sites = _run_early_passes(gr, args)
     sf_std, std_folded, ln_folded = _run_fold_passes(gr, args)
     _run_late_passes(gr, args, before, mm2conv_sites, sf_std, std_folded, ln_folded)
-    return _save_and_check(gr, args, lazy)
+    rc = _save_and_check(gr, args, lazy)
+    _print_summary(args, before, len(gr.g.node))
+    return rc
 
 
 # ==== sa_patch8: symbolic partial evaluation for Reshape
