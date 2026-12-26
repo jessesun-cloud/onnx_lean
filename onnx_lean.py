@@ -116,7 +116,7 @@ from onnx_shape import (
 from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
@@ -2225,6 +2225,8 @@ def fold_conv_add(gr):
         oc = w.shape[0]
         if b is None or b.shape != (oc,) or b.dtype != w.dtype or c.ndim > 4:
             continue
+        if c.ndim == 1 and c.size == oc and _legacy_broadcast_ok(add):
+            c = c.reshape((oc,) + (1,) * (w.ndim - 2))
         cs = (1,) * (4 - c.ndim) + tuple(c.shape)
         if cs[0] != 1 or cs[2] != 1 or cs[3] != 1 or cs[1] not in (1, oc):
             continue
@@ -3519,6 +3521,8 @@ def fold_conv_mul(gr):
         oc = w.shape[0]
         if has_bias and (b is None or b.shape != (oc,) or b.dtype != w.dtype):
             continue
+        if c.ndim == 1 and c.size == oc and _legacy_broadcast_ok(mul):
+            c = c.reshape((oc,) + (1,) * (w.ndim - 2))
         cs = (1,) * (w.ndim - c.ndim) + tuple(c.shape)
         if cs[0] != 1 or any(d != 1 for d in cs[2:]) or cs[1] not in (1, oc):
             continue
@@ -3579,6 +3583,8 @@ def collapse_conv_affine_chain(gr):
             c = gr.value(other)
             if c is None or c.dtype != np.float32 or c.ndim > w.ndim or c.size not in (1, oc):
                 break
+            if c.ndim == 1 and c.size == oc and _legacy_broadcast_ok(n):
+                c = c.reshape((oc,) + (1,) * (w.ndim - 2))
             cs = (1,) * (w.ndim - c.ndim) + tuple(c.shape)
             if cs[0] != 1 or any(d != 1 for d in cs[2:]) or cs[1] not in (1, oc):
                 break
@@ -3617,6 +3623,165 @@ def collapse_conv_affine_chain(gr):
         for n in chain:
             gr.nodes.remove(n)
         sites.append("%s -> %s" % (_node_label(conv), _node_label(chain[-1])))
+    gr.reindex()
+    return sites
+
+def _legacy_broadcast_ok(node):
+    """License for reading a 1-D constant on `node` as a per-channel
+    vector: the node itself declares legacy (pre-opset-7) broadcasting —
+    attribute broadcast=1 with axis=1, i.e. the constant's single dim
+    aligns to axis 1 (the channel axis) of the data input. Modern graphs
+    carry neither attribute (numpy broadcasting has no attributes).
+    Fail-closed: both attributes must be present with those values."""
+    attrs = {}
+    for a in node.attribute:
+        try:
+            attrs[a.name] = a.i
+        except Exception:
+            pass
+    return attrs.get("broadcast") == 1 and attrs.get("axis") == 1
+
+
+def _affine_vec(gr, c, node, channels):
+    """Per-channel (channels,) float64 reading of an affine constant c on
+    `node`, or None. Accepts a scalar, a [C] constant under the node's
+    legacy-broadcast license, and modern forms that are 1 everywhere
+    except the channel axis of a rank-4 feature map."""
+    if c is None:
+        return None
+    if c.size == 1:
+        return np.full(channels, float(c.reshape(-1)[0]), np.float64)
+    if c.ndim == 1 and c.size == channels:
+        if _legacy_broadcast_ok(node):
+            return c.astype(np.float64).reshape(channels)
+        return None
+    if c.ndim > 4:
+        return None
+    cs = (1,) * (4 - c.ndim) + tuple(c.shape)
+    if cs[0] != 1 or any(d != 1 for d in cs[2:]) or cs[1] not in (1, channels):
+        return None
+    return np.broadcast_to(c.reshape(cs[1]).astype(np.float64), (channels,)).copy()
+
+
+def fold_affine_through_relu(gr):
+    """Affine chain -> Relu -> Conv penetration. A BatchNormalization with
+    constant parameters, followed by a constant Mul and a constant Add
+    (the Caffe Scale tail), composes into one per-channel affine
+    y = K*x + C. When K is positive on every channel the affine commutes
+    through the following Relu (Relu(K*x + C) = K * Relu(x + C/K)
+    elementwise), K folds into the Conv's input channels, and the chain's
+    Add survives in front of the Relu carrying the constant C/K; the BN
+    and the Mul are removed. The producer of the BN input is irrelevant
+    (Concat / Pool / Conv). Sites whose K has a non-positive channel,
+    whose chain shape differs, or whose Relu / Conv are not
+    single-consumer are left alone. Rounding-level, like the other
+    affine folds. Returns the list of site descriptions."""
+    protected = _fold_protected(gr)
+    pinned = _pinned(gr)
+    sites = []
+    for bn in list(gr.nodes):
+        if bn.op_type != "BatchNormalization" or bn.domain or len(bn.input) < 5 or len(bn.output) != 1:
+            continue
+        if bn.output[0] in protected or bn.output[0] in pinned:
+            continue
+        if any(a.name == "training_mode" and a.i for a in bn.attribute):
+            continue
+        raw = [gr.value(bn.input[i]) for i in range(1, 5)]
+        if any(v is None for v in raw):
+            continue
+        scale, shift, mean, var = [v.astype(np.float64).reshape(-1) for v in raw]
+        nch = len(scale)
+        if any(len(v) != nch for v in (shift, mean, var)):
+            continue
+        eps = 1e-5
+        for a in bn.attribute:
+            if a.name == "epsilon":
+                eps = float(a.f)
+        k = scale / np.sqrt(var + eps)
+        K = k.copy()
+        C = shift - mean * k
+        cur = bn.output[0]
+        mul = add = None
+        add_shape = add_dtype = None
+        ok = True
+        for want in ("Mul", "Add"):
+            cons = gr.cons.get(cur, [])
+            if len(cons) != 1:
+                ok = False
+                break
+            n = cons[0]
+            if n.op_type != want or n.domain or len(n.input) != 2 or len(n.output) != 1 \
+                    or n.input[0] == n.input[1] or n.output[0] in pinned or n.output[0] in protected:
+                ok = False
+                break
+            other = n.input[1] if n.input[0] == cur else n.input[0]
+            craw = gr.value(other)
+            vec = _affine_vec(gr, craw, n, nch)
+            if vec is None:
+                ok = False
+                break
+            if want == "Mul":
+                K = K * vec
+                C = C * vec
+                mul = n
+            else:
+                C = C + vec
+                add = n
+                add_shape = tuple(craw.shape)
+                add_dtype = craw.dtype
+            cur = n.output[0]
+        if not ok or mul is None or add is None:
+            continue
+        cons = gr.cons.get(cur, [])
+        if len(cons) != 1:
+            continue
+        relu = cons[0]
+        if relu.op_type != "Relu" or relu.domain or len(relu.output) != 1 \
+                or relu.output[0] in pinned or relu.output[0] in protected:
+            continue
+        cons = gr.cons.get(relu.output[0], [])
+        if len(cons) != 1:
+            continue
+        conv = cons[0]
+        if conv.op_type != "Conv" or conv.domain or len(conv.input) < 2 \
+                or conv.input[0] != relu.output[0] or conv.output[0] in pinned:
+            continue
+        w = gr.value(conv.input[1])
+        if w is None or w.dtype not in (np.float16, np.float32) or w.ndim < 3:
+            continue
+        group = 1
+        for a in conv.attribute:
+            if a.name == "group":
+                group = int(a.i)
+        in_per = w.shape[1]
+        if in_per * group != nch or w.shape[0] % group != 0:
+            continue
+        if np.any(K <= 0):
+            continue
+        w64 = w.astype(np.float64)
+        wnew = np.empty_like(w64)
+        per_out = w.shape[0] // group
+        for o in range(w.shape[0]):
+            gidx = o // per_out
+            seg = K[gidx * in_per:(gidx + 1) * in_per]
+            wnew[o] = w64[o] * seg.reshape((in_per,) + (1,) * (w.ndim - 2))
+        base = gr.unique(conv, "_rla_w")
+        conv.input[1] = gr.add_initializer(base + "_rla_w", wnew.astype(w.dtype))
+        new_c = (C / K).astype(add_dtype).reshape(add_shape)
+        cbase = gr.unique(add, "_rla_c")
+        cname = gr.add_initializer(cbase + "_rla_c", new_c)
+        for idx in range(2):
+            if add.input[idx] == mul.output[0]:
+                add.input[idx] = bn.input[0]
+            elif add.input[idx] != bn.input[0]:
+                add.input[idx] = cname
+        gr.cons[bn.output[0]] = []
+        gr.prod.pop(bn.output[0], None)
+        gr.cons[mul.output[0]] = []
+        gr.prod.pop(mul.output[0], None)
+        gr.nodes.remove(bn)
+        gr.nodes.remove(mul)
+        sites.append("%s -> %s" % (_node_label(bn), _node_label(conv)))
     gr.reindex()
     return sites
 
@@ -6619,6 +6784,8 @@ def _parse_args():
                     help="keep training-mode BatchNormalization nodes whose input is constant (default: folded)")
     ap.add_argument("--no-fold-batchnorm", action="store_true",
                     help="keep BatchNormalization nodes (diagnostic: the fold changes results by rounding)")
+    ap.add_argument("--no-fold-affine-through-relu", action="store_true",
+                    help="keep BatchNormalization -> Mul -> Add -> Relu -> Conv chains (default: commute the affine through the Relu when its composed scale is positive on every channel and fold it into the Conv input channels)")
     ap.add_argument("--no-subgraph-clean", action="store_true",
                     help="keep Constant nodes and no-op Casts inside If/Loop/Scan bodies")
     ap.add_argument("--no-unique-node-names", action="store_true",
@@ -6958,6 +7125,8 @@ def _run_late_passes(gr, args, before, mm2conv_sites, sf_std, std_folded, ln_fol
     if not args.no_fold_conv_mul:
         late_mul = fold_conv_mul(gr)
         print("fold-conv-mul (late): folded %d Mul nodes" % len(late_mul))
+    if not args.no_fold_affine_through_relu:
+        print("fold-affine-through-relu: rewrote %d sites" % len(fold_affine_through_relu(gr)))
     late_add = [] if args.no_fold_conv_add else fold_conv_add(gr)
     print("fold-conv-add (late): folded %d Add nodes" % len(late_add))
     if not args.no_subgraph_clean:

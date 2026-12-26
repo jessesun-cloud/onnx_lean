@@ -20,7 +20,8 @@ without changing the model's numerics.
   constant subgraphs (including inside plugin-free regions), with region
   reporting so every fold is attributable.
 - **~50 exact rewrite passes**, among them:
-  - BatchNorm folding (static and training-mode), Conv affine collapsing
+  - BatchNorm folding (static and training-mode), Conv affine collapsing,
+    affine folding through ReLU
   - constant folding with a fixpoint dedup loop
   - MatMul+Add → Gemm, Expand → MatMul, MatMul → Conv rewrites,
     parallel-MatMul merging
@@ -37,7 +38,7 @@ without changing the model's numerics.
 ## Measured comparison
 
 Node counts on 60 models from the ONNX Model Zoo (validated set), each
-tool run with its standard settings: onnx_lean 0.1.0 (this tool, default flags),
+tool run with its standard settings: onnx_lean 0.1.1 (this tool, default flags),
 [onnxsim](https://github.com/daquexian/onnx-simplifier) 0.4.36, [onnxslim](https://github.com/inisis/OnnxSlim) 0.1.99, [Polygraphy](https://github.com/NVIDIA/TensorRT/tree/main/tools/Polygraphy/polygraphy) 0.53.6
 (`surgeon sanitize --fold-constants`). Equivalence of every output was
 checked with ONNX Runtime on one shared random feed per model; all
@@ -62,7 +63,7 @@ counts only.
 | [bvlcalexnet-9](https://github.com/onnx/models/raw/main/validated/vision/classification/alexnet/model/bvlcalexnet-9.onnx) | 24 | **22** | 24 | **22** | 24 |
 | [vgg16-12](https://github.com/onnx/models/raw/main/validated/vision/classification/vgg/model/vgg16-12.onnx) | 41 | **37** | 39 | 39 | 41 |
 | [resnet18-v2-7](https://github.com/onnx/models/raw/main/validated/vision/classification/resnet/model/resnet18-v2-7.onnx) | 69 | **60** | 69 | **60** | 69 |
-| [densenet-12](https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-12.onnx) | 910 | **491** | 609 | 851 | 910 |
+| [densenet-12](https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-12.onnx) | 910 | **443** | 609 | 851 | 910 |
 | [googlenet-12](https://github.com/onnx/models/raw/main/validated/vision/classification/inception_and_googlenet/googlenet/model/googlenet-12.onnx) | 143 | **142** | 143 | **142** | 143 |
 | [inception-v2-9](https://github.com/onnx/models/raw/main/validated/vision/classification/inception_and_googlenet/inception_v2/model/inception-v2-9.onnx) | 509 | **164** | 371 | 440 | 509 |
 | [efficientnet-lite4-11](https://github.com/onnx/models/raw/main/validated/vision/classification/efficientnet-lite4/model/efficientnet-lite4-11.onnx) | 188 | **180** | **180** | **180** | 188 |
@@ -76,7 +77,7 @@ counts only.
 | [yolov4](https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/yolov4/model/yolov4.onnx) | 590 | **589** | **589** | **589** | 590 |
 | [ssd_mobilenet_v1_10](https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/ssd-mobilenetv1/model/ssd_mobilenet_v1_10.onnx) | 6178 | 6175 | 6124 | **4988** | 5983 |
 | [emotion-ferplus-12-int8](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-12-int8.onnx) | 41 | **41** | **41** | 41 † | **41** |
-| [version-RFB-320-int8](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/ultraface/models/version-RFB-320-int8.onnx) | 91 | **91** | **91** | **91** | **91** |
+| [version-RFB-320-int8](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/ultraface/models/version-RFB-320-int8.onnx) | 91 | **89** | 91 | 91 | 91 |
 | [arcfaceresnet100-11-int8](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/arcface/model/arcfaceresnet100-11-int8.onnx) | 459 | **459** | **459** | 459 † | **459** |
 | [caffenet-12-int8](https://github.com/onnx/models/raw/main/validated/vision/classification/caffenet/model/caffenet-12-int8.onnx) | 26 | **26** | **26** | **26** | **26** |
 | [rcnn-ilsvrc13-3](https://github.com/onnx/models/raw/main/validated/vision/classification/rcnn_ilsvrc13/model/rcnn-ilsvrc13-3.onnx) | 22 | **20** | 22 | **20** | 22 |
@@ -96,7 +97,7 @@ counts only.
 | [age_googlenet](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/age_gender/models/age_googlenet.onnx) | 143 | **142** | 143 | **142** | 143 |
 | [gender_googlenet](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/age_gender/models/gender_googlenet.onnx) | 143 | **142** | 143 | **142** | 143 |
 | [arcfaceresnet100-8](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/arcface/model/arcfaceresnet100-8.onnx) | 412 | **256** | 361 | 307 | 412 |
-| [emotion-ferplus-2](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-2.onnx) | 80 | **43** | fail | fail | 52 |
+| [emotion-ferplus-2](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-2.onnx) | 80 | **33** | fail | fail | 52 |
 | [emotion-ferplus-7](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-7.onnx) | 52 | **32** | 38 | 34 | 52 |
 | [version-RFB-320](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/ultraface/models/version-RFB-320.onnx) | 242 | **125** | **125** | 165 | 195 |
 | [version-RFB-640](https://github.com/onnx/models/raw/main/validated/vision/body_analysis/ultraface/models/version-RFB-640.onnx) | 242 | **125** | **125** | 165 | 195 |
@@ -108,9 +109,9 @@ counts only.
 | [caffenet-12-qdq](https://github.com/onnx/models/raw/main/validated/vision/classification/caffenet/model/caffenet-12-qdq.onnx) | 67 | **67** | **67** | **67** | **67** |
 | [caffenet-12](https://github.com/onnx/models/raw/main/validated/vision/classification/caffenet/model/caffenet-12.onnx) | 24 | **22** | 24 | **22** | 24 |
 | [densenet-12-int8](https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-12-int8.onnx) | 495 | **495** | **495** | **495** | **495** |
-| [densenet-3](https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-3.onnx) | 668 | 609 | 668 | **550** | 668 |
+| [densenet-3](https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-3.onnx) | 668 | **443** | 668 | 550 | 668 |
 | [efficientnet-lite4-11-int8](https://github.com/onnx/models/raw/main/validated/vision/classification/efficientnet-lite4/model/efficientnet-lite4-11-int8.onnx) | 122 | **122** | **122** | **122** | **122** |
-| **Total** | **37525** | **28114** | — ‡ | — ‡ | **35192** |
+| **Total** | **37525** | **27888** | — ‡ | — ‡ | **35192** |
 
 Bold marks the lowest node count among outputs ONNX Runtime could
 load and execute. † the tool's output for this model could not be
@@ -120,12 +121,15 @@ has a 60-model total; over the 59 models each completes, onnxsim totals
 27928 and onnxslim 30644.
 
 Head-to-head on node count (same model, both tools succeeded):
-onnx_lean beats onnxsim 36–4 (18 ties), onnxslim 22–8 (29 ties),
-Polygraphy 46–1 (13 ties). onnx_lean has the lowest total of the tools
+onnx_lean beats onnxsim 37–4 (17 ties), onnxslim 24–7 (28 ties),
+Polygraphy 47–1 (12 ties). onnx_lean has the lowest total of the tools
 that complete all 60 models, and is the only tool that completes all 60
-with every measurable output numerically clean. onnxslim's best batch
-rests on a single model (densenet-3, −59 nodes vs onnx_lean there), a
-legacy-opset graph whose source ONNX Runtime cannot execute.
+with every measurable output numerically clean. The 0.1.1 folding
+passes — affine-through-activation folding and the legacy-broadcast
+affine folds — account for the largest single-model gains
+(densenet-3 609 → 443, densenet-12 491 → 443, emotion-ferplus-2
+43 → 33); densenet-3 and emotion-ferplus-2 are legacy-opset graphs
+whose sources ONNX Runtime cannot execute.
 
 ## Companion tool: onnx_shape.py
 
@@ -181,8 +185,8 @@ python3 bench.py            # ~12 GB of models; results in bench_work/results.js
 ```
 
 Node counts and ORT diffs are deterministic; wall times are reported but are
-not part of the comparison. The table was measured with onnx_lean 0.1.0 at
-its default settings; in 0.1.0 the constant-evaluation engine and the shape
+not part of the comparison. The table was measured with onnx_lean 0.1.1 at
+its default settings; the constant-evaluation engine and the shape
 algebra are on by default.
 
 ## Design principles

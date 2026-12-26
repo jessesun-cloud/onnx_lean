@@ -18,8 +18,8 @@
 #
 # Node counts include nodes inside subgraphs (If/Loop bodies), recursively.
 # Node counts and ORT diffs are deterministic; wall times are not part of the
-# comparison. The published table was measured with onnx_lean 0.1.0 at its
-# default settings (const-eval and shape algebra are on by default there).
+# comparison. The published table was measured with onnx_lean 0.1.1 at its
+# default settings (const-eval and shape algebra are on by default).
 #
 # Usage:  python3 bench.py [--tools lean,sim,slim,poly] [--work DIR]
 # Models and outputs land under <work>/ (default ./bench_work, ~12 GB of models).
