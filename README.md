@@ -38,7 +38,7 @@ without changing the model's numerics.
 ## Measured comparison
 
 Node counts on 60 models from the ONNX Model Zoo (validated set), each
-tool run with its standard settings: onnx_lean 0.1.1 (this tool, default flags),
+tool run with its standard settings: onnx_lean 0.1.3 (this tool, default flags),
 [onnxsim](https://github.com/daquexian/onnx-simplifier) 0.4.36, [onnxslim](https://github.com/inisis/OnnxSlim) 0.1.99, [Polygraphy](https://github.com/NVIDIA/TensorRT/tree/main/tools/Polygraphy/polygraphy) 0.53.6
 (`surgeon sanitize --fold-constants`). Equivalence of every output was
 checked with ONNX Runtime on one shared random feed per model; all
@@ -69,7 +69,7 @@ counts only.
 | [efficientnet-lite4-11](https://github.com/onnx/models/raw/main/validated/vision/classification/efficientnet-lite4/model/efficientnet-lite4-11.onnx) | 188 | **180** | **180** | **180** | 188 |
 | [super-resolution-10](https://github.com/onnx/models/raw/main/validated/vision/super_resolution/sub_pixel_cnn_2016/model/super-resolution-10.onnx) | 12 | **10** | **10** | **10** | **10** |
 | [yolov3-12](https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/yolov3/model/yolov3-12.onnx) | 489 | **388** | 403 | 403 | 487 |
-| [MaskRCNN-12](https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/mask-rcnn/model/MaskRCNN-12.onnx) | 3886 | **2869** | fail | 3089 † | 3820 |
+| [MaskRCNN-12](https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/mask-rcnn/model/MaskRCNN-12.onnx) | 3886 | **2868** | fail | 3089 † | 3820 |
 | [fcn-resnet50-12](https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/fcn/model/fcn-resnet50-12.onnx) | 157 | 139 | **138** | **138** | 145 |
 | [squeezenet1.0-12-int8](https://github.com/onnx/models/raw/main/validated/vision/classification/squeezenet/model/squeezenet1.0-12-int8.onnx) | 65 | **65** | **65** | **65** | **65** |
 | [shufflenet-3](https://github.com/onnx/models/raw/main/validated/vision/classification/shufflenet/model/shufflenet-3.onnx) | 202 | **153** | 202 | **153** | 202 |
@@ -111,7 +111,7 @@ counts only.
 | [densenet-12-int8](https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-12-int8.onnx) | 495 | **495** | **495** | **495** | **495** |
 | [densenet-3](https://github.com/onnx/models/raw/main/validated/vision/classification/densenet-121/model/densenet-3.onnx) | 668 | **443** | 668 | 550 | 668 |
 | [efficientnet-lite4-11-int8](https://github.com/onnx/models/raw/main/validated/vision/classification/efficientnet-lite4/model/efficientnet-lite4-11-int8.onnx) | 122 | **122** | **122** | **122** | **122** |
-| **Total** | **37525** | **27888** | — ‡ | — ‡ | **35192** |
+| **Total** | **37525** | **27887** | — ‡ | — ‡ | **35192** |
 
 Bold marks the lowest node count among outputs ONNX Runtime could
 load and execute. † the tool's output for this model could not be
@@ -129,7 +129,11 @@ passes — affine-through-activation folding and the legacy-broadcast
 affine folds — account for the largest single-model gains
 (densenet-3 609 → 443, densenet-12 491 → 443, emotion-ferplus-2
 43 → 33); densenet-3 and emotion-ferplus-2 are legacy-opset graphs
-whose sources ONNX Runtime cannot execute.
+whose sources ONNX Runtime cannot execute. The 0.1.3 shape-chain
+folding (Gather(Shape) terminals in Reshape targets) adds
+MaskRCNN-12 2869 → 2868; 0.1.2/0.1.3 also fixed a shape-algebra
+evaluation defect on float division chains (no node-count change
+on this set).
 
 ## Companion tool: onnx_shape.py
 
@@ -185,7 +189,7 @@ python3 bench.py            # ~12 GB of models; results in bench_work/results.js
 ```
 
 Node counts and ORT diffs are deterministic; wall times are reported but are
-not part of the comparison. The table was measured with onnx_lean 0.1.1 at
+not part of the comparison. The table was measured with onnx_lean 0.1.3 at
 its default settings; the constant-evaluation engine and the shape
 algebra are on by default.
 

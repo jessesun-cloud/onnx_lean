@@ -116,7 +116,7 @@ from onnx_shape import (
 from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
 
-__version__ = "0.1.1"
+__version__ = "0.1.3"
 
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
@@ -2986,7 +2986,7 @@ def fold_softmax_consumer(gr):
 
 def _fsr_needs_sym(gr, protected, tainted):
     """True when fold_shape_reshape can actually read sym: some Reshape's Concat target has an input that is not a
-    constant and is produced by Slice(Shape(y)) with y untainted — the only branch that reads sym. When this is
+    constant and is produced by Slice(Shape(y)) or Gather(Shape(y), const) with y untainted — the only branches that read sym. When this is
     False the pass runs with sym = {} and that branch is unreachable, so skipping shape inference is exact.
     The census is a superset of the read condition (it ignores the pass's per-input early breaks), so it can
     only over-trigger inference, never skip a needed one."""
@@ -3001,9 +3001,9 @@ def _fsr_needs_sym(gr, protected, tainted):
             if gr.value(t) is not None:
                 continue
             uw = _fsr_unwrap(gr, t)
-            if uw is None or uw[0] not in ("slice", "slice_scaled"):
+            if uw is None or uw[0] not in ("slice", "slice_scaled", "gather"):
                 continue
-            sl = uw[1][0] if uw[0] == "slice_scaled" else uw[1]
+            sl = uw[1][0] if uw[0] in ("slice_scaled", "gather") else uw[1]
             sh = _fsr_shape_of(gr, sl)
             if sh is not None and sh.input \
                     and sh.input[0] not in tainted:
@@ -3054,7 +3054,10 @@ def _fsr_unwrap(gr, t):
     _merged_shapes, never the wrapped value, and writes -1 for a
     dynamic dim, so a Cast in the stack cannot corrupt the result. A
     constant under a Cast is refused (its value would be read after
-    the dtype change)."""
+    the dtype change). A Gather terminal is a one-dim Slice:
+    Gather(Shape(y), i) under the same wrappers returns
+    ("gather", (node, i)) and the selected dim is read from
+    _merged_shapes exactly like the Slice branch."""
     cur, cast_seen = t, False
     for _ in range(8):
         v = gr.value(cur)
@@ -3071,6 +3074,22 @@ def _fsr_unwrap(gr, t):
             if len(n.input) == 1 and attr(n, "starts") is not None and attr(n, "ends") is not None:
                 return ("slice", n)
             return None
+        if n.op_type == "Gather":
+            if len(n.input) != 2 or attr(n, "axis") not in (None, 0, -1):
+                return None
+            iv = gr.value(n.input[1])
+            if iv is None:
+                return None
+            ia = np.asarray(iv).reshape(-1)
+            if ia.size != 1:
+                return None
+            try:
+                _f = float(ia[0])
+            except Exception:
+                return None
+            if _f != int(_f):
+                return None
+            return ("gather", (n, int(_f)))
         if n.op_type == "Cast":
             if len(n.input) != 1:
                 return None
@@ -3079,7 +3098,7 @@ def _fsr_unwrap(gr, t):
             continue
         if n.op_type == "Unsqueeze":
             axes, _a = _unsqueeze_axes(gr, n)
-            if axes is None or len(axes) != 1 or len(n.input) != 1:
+            if axes is None or len(axes) != 1 or len(n.input) not in (1, 2):
                 return None
             cur = n.input[0]
             continue
@@ -3119,10 +3138,13 @@ def _fsr_unwrap(gr, t):
 
 
 def fold_shape_reshape(gr):
-    """Reshape(x, Concat(axis 0)(c_i)) where every Concat input is a constant or Slice(Shape(y), const starts/ends) and
+    """Reshape(x, Concat(axis 0)(c_i)) where every Concat input is a constant, Slice(Shape(y), const starts/ends), or Gather(Shape(y), const scalar index) (a one-dim Slice) and
     the dims of y that it selects are known from _symbolic_shapes: the target vector becomes a constant. A dim that is
     dynamic (batch, seq) is written as -1 (Reshape infers it from the element count), so only one may be dynamic; a 0 in the
     target (allowzero=0 copies an input dim) or two dynamic dims skip the site. Exact for every size of the dynamic dim.
+    If a constant part of the target already carries a literal -1, the roles swap instead: the dynamic dim keeps the -1
+    and the literal -1 becomes the static quotient of the data input's element count (the swap requires the data input
+    to carry that same single dynamic dim, an unscaled selection, and an exactly divisible static product).
     Default on (--no-fold-shape-reshape disables). Returns sites."""
     protected = _fold_protected(gr)
     tainted = _plugin_tainted(gr)
@@ -3142,17 +3164,47 @@ def fold_shape_reshape(gr):
         if c is None or c.op_type != "Concat" or attr(c, "axis") not in (0, -1) or c.output[0] in protected:
             continue
         target, dyn, ok = [], 0, True
+        lit_neg1, lit_pos, dyn_pos, dyn_sym, dyn_scale = 0, -1, -1, None, 1
         for t in c.input:
             v = gr.value(t)
             if v is not None:
                 if np.asarray(v).ndim != 1:
                     ok = False; break
-                target.extend(int(x) for x in np.asarray(v).reshape(-1)); continue
+                _vals = [int(x) for x in np.asarray(v).reshape(-1)]
+                if _vals.count(-1) == 1:
+                    lit_pos = len(target) + _vals.index(-1)
+                lit_neg1 += _vals.count(-1)
+                target.extend(_vals); continue
             uw = _fsr_unwrap(gr, t)
             if uw is None:
                 ok = False; break
             if uw[0] == "const":
-                target.extend(int(x) for x in uw[1]); continue
+                _vals = [int(x) for x in uw[1]]
+                if _vals.count(-1) == 1:
+                    lit_pos = len(target) + _vals.index(-1)
+                lit_neg1 += _vals.count(-1)
+                target.extend(_vals); continue
+            if uw[0] == "gather":
+                gn, gidx = uw[1]
+                sh = _fsr_shape_of(gr, gn)
+                if sh is None or sh.op_type != "Shape" or sh.domain not in ("", "ai.onnx") or (sh.input[0] in tainted and sh.input[0] not in declared and sh.input[0] not in _contract_bound(gr)):
+                    ok = False; break
+                dims = sym.get(sh.input[0])
+                if dims is None:
+                    ok = False; break
+                rank = len(dims)
+                a = gidx + rank if gidx < 0 else gidx
+                if a < 0 or a >= rank:
+                    ok = False; break
+                d = dims[a]
+                if isinstance(d, int):
+                    if d <= 0:
+                        ok = False; break
+                    target.append(d)
+                else:
+                    dyn += 1; dyn_pos = len(target); dyn_sym = d; dyn_scale = 1
+                    target.append(-1)
+                continue
             scale = 1
             if uw[0] == "slice_scaled":
                 sl, scale = uw[1]
@@ -3187,11 +3239,41 @@ def fold_shape_reshape(gr):
                         ok = False; break
                     target.append(d * scale)
                 else:
-                    dyn += 1; target.append(-1)
+                    dyn += 1; dyn_pos = len(target); dyn_sym = d; dyn_scale = scale
+                    target.append(-1)
             if not ok:
                 break
-        if not ok or dyn > 1 or 0 in target or target.count(-1) != dyn:
+        if not ok or dyn > 1 or 0 in target or any(x < -1 for x in target):
             continue
+        if target.count(-1) != dyn:
+            # The dynamic dim was written as -1 while a constant part of
+            # the target already carries a literal -1 (the exported
+            # [batch, -1] idiom): swap roles -- the dynamic dim keeps
+            # the -1 and the literal -1 becomes the static quotient of
+            # the data input's element count. Exact for every size of
+            # the dynamic dim; fail-closed on any mismatch.
+            if dyn != 1 or lit_neg1 != 1 or target.count(-1) != 2 \
+                    or dyn_pos < 0 or lit_pos < 0 or dyn_scale != 1 \
+                    or dyn_sym is None:
+                continue
+            ddims = sym.get(r.input[0])
+            if ddims is None:
+                continue
+            _syms = [d for d in ddims if not isinstance(d, int)]
+            if _syms != [dyn_sym] or any(d <= 0 for d in ddims
+                                         if isinstance(d, int)):
+                continue
+            _stot = 1
+            for d in ddims:
+                if isinstance(d, int):
+                    _stot *= d
+            _p = 1
+            for x in target:
+                if x > 0:
+                    _p *= x
+            if _stot % _p or _stot // _p <= 0:
+                continue
+            target[lit_pos] = _stot // _p
         if dyn == 0 and not target:
             continue
         name = r.name + "_shape_fold"

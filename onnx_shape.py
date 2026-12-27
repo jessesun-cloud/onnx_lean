@@ -667,6 +667,28 @@ def _sa_eval_node(gr, prod, n, res, depth, memo):
         v = _sa_inputs(gr, prod, n, res, depth, memo, 2)
         if v is None:
             return None
+        if np.asarray(v[0]).dtype.kind == "f" or \
+                np.asarray(v[1]).dtype.kind == "f":
+            # Float chain (e.g. a pad_same formula through a float
+            # Cast): ONNX arithmetic is true arithmetic there. An
+            # int64 coercion would floor the Div and lose the
+            # fraction a later Ceil/Floor depends on, so evaluate in
+            # float64 and let the graph's own Casts truncate.
+            a = np.asarray(v[0], dtype=np.float64)
+            b = np.asarray(v[1], dtype=np.float64)
+            if op in ("Div", "Mod") and np.any(b == 0):
+                return None
+            if op == "Add":
+                r = a + b
+            elif op == "Sub":
+                r = a - b
+            elif op == "Mul":
+                r = a * b
+            elif op == "Div":
+                r = a / b
+            else:
+                r = np.mod(a, b)
+            return r if np.all(np.abs(r) < (1 << 62)) else None
         a = np.asarray(v[0], dtype=np.int64)
         b = np.asarray(v[1], dtype=np.int64)
         if op in ("Div", "Mod") and (np.any(b == 0) or np.any(a < 0)
@@ -685,7 +707,11 @@ def _sa_eval_node(gr, prod, n, res, depth, memo):
         return r if np.all(np.abs(r) < (1 << 62)) else None
     if op == "Neg":
         v = _sa_inputs(gr, prod, n, res, depth, memo, 1)
-        return None if v is None else -np.asarray(v[0], dtype=np.int64)
+        if v is None:
+            return None
+        a = np.asarray(v[0])
+        return -a.astype(np.float64) if a.dtype.kind == "f" \
+            else -a.astype(np.int64)
     if op == "Ceil":
         v = _sa_inputs(gr, prod, n, res, depth, memo, 1)
         if v is None:
