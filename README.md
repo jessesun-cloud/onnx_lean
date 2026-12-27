@@ -130,8 +130,8 @@ Bold marks the lowest node count among outputs ONNX Runtime could
 load and execute. † the tool's output for this model could not be
 loaded/executed by ONNX Runtime. ‡ onnxsim fails on MaskRCNN-12 and
 emotion-ferplus-2, and onnxslim fails on emotion-ferplus-2, so neither
-has a 60-model total; over the 59 models each completes, onnxsim totals
-27928 and onnxslim 30644.
+has a 60-model total; over the models each completes — 58 for
+onnxsim, 59 for onnxslim — onnxsim totals 27928 and onnxslim 30644.
 
 Head-to-head on node count (same model, both tools succeeded):
 onnx_lean beats onnxsim 37–4 (17 ties), onnxslim 24–7 (28 ties),
