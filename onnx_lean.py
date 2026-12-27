@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 """Rewrite an ONNX graph for faster TensorRT execution.
 
---drop-feature-casts   Remove lossless FP16->FP32->FP16 round trips on the large feature maps.
---fold-attn-mask       In temporal_aggregator/agent, fold the 1/sqrt(d) scale and the additive key mask into
-                       the QK^T matmul by augmenting the head dim (64 -> 72), removing two passes over
-                       the [8,1700,1700] score matrix.
-
 Always applied (each can be disabled, except the first):
 eliminate-dropout      (disable with --no-eliminate-dropout) Dropout in inference form (mask output unused, training_mode absent or a
                        constant false) is removed. Skipped when the output is a graph output, read in a subgraph or _pinned.
@@ -60,10 +55,6 @@ fold-batchnorm         Fold inference BatchNormalization into the preceding cons
 
                        Move FLOAT->HALF casts above Concat/Slice/layout ops so the
                        region runs in FP16; exact, since each value is still rounded once. Cancels HALF->FLOAT casts.
-matmul-to-conv         Rewrite large constant-weight MatMuls ([1,900,6,256]x[256,256], with bias and Relu) as
-                       Transpose -> 1x1 Conv -> Transpose in a [1,K,A,B] layout (every dim <= 4096). The safety
-                       builder only has FFMA GEMM kernels but runs convolutions on tensor cores.
-                       ON by default (disable with --no-matmul-to-conv); --min-conv-rows sets the size threshold.
 expand-to-matmul       (disable with --no-expand-to-matmul; --expand-to-matmul is still accepted and does nothing)
                        Broadcast Expand of a run of size-1 axes (the map kps_generator z value) becomes
                        Reshape -> MatMul(ones) -> Reshape. The safety builder rejects Expand but accepts MatMul.
@@ -85,9 +76,7 @@ arith identities       (--arith-identities, default off) After constant folding,
                        Graph outputs, pinned/subgraph-referenced tensors, shape-gated constant subgraphs and the Muls
                        made by broadcast Concat are never touched. Float16/32/64 and int32/int64 only.
 
-Usage: onnx_lean.py in.onnx out.onnx [--drop-feature-casts] [--fold-attn-mask]
-                                          [--no-matmul-to-conv]
-                                          [--no-expand-to-matmul]
+Usage: onnx_lean.py in.onnx out.onnx [--no-expand-to-matmul]
                                           [--no-broadcast-concat]
 """
 import argparse
@@ -116,7 +105,7 @@ from onnx_shape import (
 from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
@@ -1023,66 +1012,6 @@ def _apply_layout(gr, a, ops):
     return a
 
 
-
-
-def matmul_to_conv(gr, min_rows):
-    """MatMul(x[1,A,B,K], W[1,1,K,N]) (+ bias Add, + Relu) with A*B >= min_rows ->
-    Transpose(0,3,1,2) -> Conv 1x1 (+ Relu) -> Transpose(0,2,3,1).
-
-    The safety builder only has FFMA (no tensor-core) GEMM kernels, while its convolutions use tensor cores.
-    The [1,K,A,B] layout keeps every dim <= 4096 (safety consistency check), unlike a [A*B,K,1,1] batch.
-    """
-    count = 0
-    for mm in list(gr.nodes):
-        if mm.op_type != "MatMul":
-            continue
-        w = gr.value(mm.input[1])
-        xs = gr.shape(mm.input[0])
-        if w is None or w.ndim != 4 or w.shape[:2] != (1, 1) or not xs or len(xs) != 4 or xs[0] != 1:
-            continue
-        k, n = w.shape[2:]
-        if xs[3] != k or xs[1] * xs[2] < min_rows or max(xs[1], xs[2], k, n) > 4096:
-            continue
-        base = gr.unique(mm, "_nchw", "_conv_w", "_conv_b", "_conv", "_relu", "_nhwc", "_to_nchw", "_to_nhwc")
-        tail, bias = mm, None
-        users = gr.cons[mm.output[0]]
-        if len(users) == 1 and users[0].op_type == "Add":
-            add = users[0]
-            other = add.input[1] if add.input[0] == mm.output[0] else add.input[0]
-            b = gr.value(other)
-            if b is not None and b.size == n and b.shape[-1] == n:
-                tail, bias = add, b.reshape(n).astype(w.dtype)
-        relu = None
-        if bias is not None:
-            users = gr.cons[tail.output[0]]
-            if len(users) == 1 and users[0].op_type == "Relu":
-                relu = users[0]
-                tail = relu
-        if tail.output[0] in {t.name for t in gr.g.output}:
-            continue
-        wc = np.ascontiguousarray(w.reshape(k, n).T.reshape(n, k, 1, 1))
-        conv_in = [base + "_nchw", gr.add_initializer(base + "_conv_w", wc)]
-        if bias is not None:
-            conv_in.append(gr.add_initializer(base + "_conv_b", bias))
-        new = [helper.make_node("Transpose", [mm.input[0]], [conv_in[0]], name=base + "_to_nchw",
-                                perm=[0, 3, 1, 2]),
-               helper.make_node("Conv", conv_in, [base + "_conv"], name=base + "_conv",
-                                kernel_shape=[1, 1], strides=[1, 1], pads=[0, 0, 0, 0])]
-        last = base + "_conv"
-        if relu is not None:
-            new.append(helper.make_node("Relu", [last], [base + "_relu"], name=base + "_relu"))
-            last = base + "_relu"
-        new.append(helper.make_node("Transpose", [last], [base + "_nhwc"], name=base + "_to_nhwc",
-                                    perm=[0, 2, 3, 1]))
-        at = gr.nodes.index(mm)
-        gr.nodes[at:at] = new
-        gr.replace_uses(tail.output[0], base + "_nhwc")
-        if tail.output[0] in gr.vi:
-            gr.vi[base + "_nhwc"] = gr.vi[tail.output[0]]
-        gr.reindex()
-        count += 1
-    eliminate_dead(gr)
-    return count
 
 
 def broadcast_concat(gr, min_inputs):
@@ -6076,6 +6005,35 @@ CE_V2_OPS = {"ReduceSum", "ReduceMean", "BatchNormalization", "MatMul", "CumSum"
 # of materializing them (rc10; priced by petrlearn-001).
 CE_REGION_FRONTIER_BUDGET = 64 << 20
 _CEV2_STATE = {"on": False, "records": None, "subs_dir": None}
+# 0.1.4 --debug-log: payloads stashed by the post hooks, written once by _write_debug_log at end of run.
+_DEBUG_STATE = {"sites": [], "folds": {"std": [], "ln": []}}
+
+
+def _write_debug_log(path):
+    doc = {"regions": _CEV2_STATE.get("records") or [],
+           "sites": list(_DEBUG_STATE["sites"]),
+           "folds": {"std": list(_DEBUG_STATE["folds"]["std"]), "ln": list(_DEBUG_STATE["folds"]["ln"])}}
+    try:
+        with open(path, "w") as f:
+            json.dump(doc, f, indent=1)
+        print("debug-log: wrote %s" % path)
+    except Exception as e:
+        print("debug-log: WARNING could not write %s: %s" % (path, e))
+
+
+def _cev2_cleanup_subs():
+    # 0.1.4: remove exactly this run's const-eval temp dir (recorded subs_dir, a.dst-derived by
+    # _x_consteval); never glob. No-op if const-eval did not run.
+    d = _CEV2_STATE.get("subs_dir")
+    if not d:
+        return
+    import shutil as _shutil
+    if os.path.isdir(d):
+        try:
+            _shutil.rmtree(d)
+            print("const-eval: removed temp subs %s" % d)
+        except Exception as e:
+            print("const-eval: WARNING could not remove temp subs %s: %s" % (d, e))
 
 
 def _cev2_admit_node(n):
@@ -6792,172 +6750,43 @@ def _const_residue(g):
             if n.input and all(i in const for i in n.input if i)]
 
 def _parse_args():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)
     ap.add_argument("--version", action="version", version="onnx_lean " + __version__)
     ap.description = "onnx_lean " + __version__ + (" -- " + ap.description if ap.description else "")
-    ap.add_argument("src")
+    ap.add_argument("src", nargs="?", default=None, help="source model (required unless --list-passes is given)")
     ap.add_argument("dst", nargs="?", default=None, help="output path (default: SRC with .lean inserted before the extension)")
-    ap.add_argument("--drop-feature-casts", action="store_true")
-    ap.add_argument("--fold-attn-mask", action="store_true")
-    ap.add_argument("--matmul-to-conv", action="store_true",
-                    help="accepted for compatibility; matmul-to-conv is on by default")
-    ap.add_argument("--no-matmul-to-conv", action="store_true",
-                    help="keep large constant-weight MatMuls as MatMul (default: rewrite them as Transpose -> 1x1 Conv -> "
-                         "Transpose; the safety engine was faster with it, 70.6 vs 79.9 ms on SOC2)")
-    ap.add_argument("--no-transpose-through-unary", action="store_true",
-                    help="keep Transpose -> Relu/Gelu/Sigmoid/... -> Transpose pairs (default: cancel them, exact)")
-    ap.add_argument("--min-conv-rows", type=int, default=4096)
-    ap.add_argument("--no-broadcast-concat", action="store_true", help="keep Concat-of-identical-inputs as is")
-    ap.add_argument("--no-matmul-add-gemm", action="store_true",
-                    help="keep single MatMul+Add(const bias) pairs unfused (default: fuse to Gemm)")
-    ap.add_argument("--no-concat-through-unsqueeze", action="store_true",
-                    help="keep Concat-of-Unsqueezes as is (default: push Concat through)")
     ap.add_argument("--min-concat-inputs", type=int, default=4)
     ap.add_argument("--min-cast-elems", type=int, default=100_000)
-    ap.add_argument("--no-project-points-direct", action="store_true",
-                    help="keep keypoint projection as transpose/MatMul/transpose (default: MatMul(X, P^T), default on)")
-    ap.add_argument("--drop-identity", action="store_true", help="accepted for compatibility; Identity removal is on by default")
-    ap.add_argument("--no-drop-identity", action="store_true", help="keep Identity nodes (some become full copies in TRT)")
-    ap.add_argument("--affine-before-transpose", action="store_true",
-                    help="apply the FPN feat_align affine on the conv output, before the flatten Transpose")
-    ap.add_argument("--expand-to-matmul", action="store_true",
-                    help="accepted for compatibility; broadcast Expand rewriting is on by default now")
-    ap.add_argument("--no-expand-to-matmul", action="store_true",
-                    help="keep broadcast Expand nodes (the safety builder rejects Expand, so a safety build needs the rewrite)")
-    ap.add_argument("--split-osa-concat", action="store_true",
-                    help="VoVNet OSA concat + 1x1 conv -> two concats/convs + Add, so TensorRT writes the concat in place")
-    ap.add_argument("--fold-list", metavar="FILE", help="write the names of the folded nodes to FILE")
+    ap.add_argument("--debug-log", metavar="FILE", dest="debug_log", default=None,
+                    help="write ONE JSON debug log to FILE at the end of a successful run: "
+                         '{"regions": const-eval region records, "sites": rewritten sites, "folds": {"std": [...], "ln": [...]}}')
     ap.add_argument("--qdq-fpn", metavar="AMAX_JSON",
                     help="explicit INT8 (Q/DQ) for /neck/fpn_convs.*; JSON maps each conv input tensor to its amax")
     ap.add_argument("--qdq-value", metavar="TENSOR=AMAX_NPY",
                     help="fake-quantize TENSOR per channel (last axis) with amax from a .npy (accuracy experiments)")
-    ap.add_argument("--shape-algebra", action="store_true",
-                    help="candidate: enrich shapefold's concrete-shape map by evaluating shape tensors and propagating shapes through shape-deterministic ops (exact integer algebra, fail-closed)")
-    ap.add_argument("--fold-shape", action="store_true",
-                    help="preset: --shapefold --rangefold (now the default; kept so existing command lines still parse); the "
-                         "dedup of the initializers those folds create runs to a fixpoint inside the invocation")
-    ap.add_argument("--no-fold-shape", action="store_true",
-                    help="skip the --fold-shape preset (no Shape->initializer materialisation, no Range fold); default on")
-    ap.add_argument("--arith-identities", action="store_true",
-                    help="accepted for compatibility; arith identities are on by default (see --no-arith-identities)")
-    ap.add_argument("--no-arith-identities", action="store_true",
-                    help="keep Mul(x, ones) / Div(x, ones) nodes (default: bypassed after constant folding when the "
-                         "broadcast provably keeps x's shape)")
-    ap.add_argument("--no-canonicalize-reshape-spec", action="store_true",
-                    help="skip the Reshape target canonicalisation (Shape-derived target entries proven equal to the "
-                         "data input's own dims become 0 placeholders; a single remaining computed entry becomes -1)")
-    ap.add_argument("--no-drop-output-noops", action="store_true",
-                    help="keep output-bound Identity / no-op Cast nodes")
-    ap.add_argument("--no-identity-reshape-flatten", action="store_true",
-                    help="keep statically-identity Reshape/Flatten nodes")
-    ap.add_argument("--constelim", action="store_true",
-                    help="eliminate Constant nodes: dedup canonically-equal ones (B2), move the rest into initializers (B1), "
-                         "reference-evaluator fallback for the two fold-decline classes (B3a), then initializer<->initializer content "
-                         "dedup of tensors > 256 B (B2x) (default off; see constelim())")
-    ap.add_argument("--const-eval", action="store_true",
-                    help="terminal pass: evaluate the constant regions left in the output with the fold's evaluator and "
-                         "replace their frontiers by initializers, under byte caps (default off; see consteval())")
-    ap.add_argument("--no-fold-scalar-mul", action="store_true",
-                    help="keep Mul-by-scalar nodes next to Conv/MatMul/Gemm (default: folded into the weight)")
-    ap.add_argument("--no-safety-rewrites", action="store_true",
-                    help="keep Pow(x, 2) and Upsample (not in the TensorRT safety restricted mode list); default: rewritten to "
-                         "Mul(x, x) and Resize")
-    ap.add_argument("--no-fold-training-batchnorm", action="store_true",
-                    help="keep training-mode BatchNormalization nodes whose input is constant (default: folded)")
-    ap.add_argument("--no-fold-batchnorm", action="store_true",
-                    help="keep BatchNormalization nodes (diagnostic: the fold changes results by rounding)")
-    ap.add_argument("--no-fold-affine-through-relu", action="store_true",
-                    help="keep BatchNormalization -> Mul -> Add -> Relu -> Conv chains (default: commute the affine through the Relu when its composed scale is positive on every channel and fold it into the Conv input channels)")
-    ap.add_argument("--no-subgraph-clean", action="store_true",
-                    help="keep Constant nodes and no-op Casts inside If/Loop/Scan bodies")
-    ap.add_argument("--no-unique-node-names", action="store_true",
-                    help="keep duplicate node names (ORT rejects such a model); default: rename repeats to <name>_dupK")
-    ap.add_argument("--no-drop-identity-split", action="store_true",
-                    help="keep Split nodes with a single output (an identity; default: remove them)")
-    ap.add_argument("--castelim", action="store_true",
-                    help="widened Cast elimination at the no-op-cast position: also delete identity Casts proven by a wide "
-                         "type oracle (declared / initializer / inferred types) under new guards (default off; see castelim_pass())")
-    ap.add_argument("--no-transpose-to-reshape", action="store_true",
-                    help="keep Transposes that move no data (static shape, non-1 dims in order) instead of turning them into Reshapes")
-    ap.add_argument("--no-collapse-layout-chains", action="store_true",
-                    help="keep chains of Reshape/Squeeze/Unsqueeze/Flatten nodes instead of collapsing them into one Reshape")
-    ap.add_argument("--no-collapse-unsqueeze", action="store_true",
-                    help="keep Unsqueeze->Unsqueeze chains as they are (default: one Unsqueeze with the combined axes)")
-    ap.add_argument("--no-collapse-reshapes", action="store_true",
-                    help="keep Reshape->Reshape pairs as they are")
-    ap.add_argument("--no-collapse-transposes", action="store_true",
-                    help="keep Transpose->Transpose pairs as they are")
-    ap.add_argument("--no-fold-conv-add", action="store_true",
-                    help="keep a constant Add after a Conv as a separate node instead of folding it into the Conv bias")
-    ap.add_argument("--no-reshape-zero-copy", action="store_true",
-                    help="keep the Shape-computed Reshape targets (batch dims not replaced by the 0 placeholder)")
-    ap.add_argument("--no-merge-parallel-matmul", action="store_true",
-                    help="keep parallel MatMul+Add projections as separate nodes (the merge is not bit-exact)")
-    ap.add_argument("--no-drop-relu-before-clip", action="store_true", help="keep Relu before a non-negative Clip")
-    ap.add_argument("--no-constants-to-initializers", action="store_true", help="keep Constant nodes as nodes")
-    ap.add_argument("--no-dedup-initializers", action="store_true", help="skip the final initializer dedup (B2x initdedup) in the main pipeline")
-    ap.add_argument("--no-static-gather", action="store_true",
-                    help="keep Gather(Shape(x)) nodes whose dims are static (ORT symbolic shape inference)")
-    ap.add_argument("--no-cse-before-merge", action="store_true",
-                    help="skip the layout CSE that runs before the sibling-Slice merge (default on), so identical decoder-layer "
-                         "Slices/Transposes are merged before they become Splits")
     ap.add_argument("--reshape-dynamic-dim", action="store_true",
                     help="opt-in: Reshape targets whose one dynamic entry is computed by a Shape chain -> -1 for it (off by default; "
                          "verified bit-exact on two models only)")
-    ap.add_argument("--no-merge-sibling-slices", action="store_true",
-                    help="skip the sibling-Slice merge (default on): Slices that tile one axis of a static tensor -> one Split")
-    ap.add_argument("--no-fold-shape-reshape", action="store_true",
-                    help="keep Reshape targets built by Concat of Slice(Shape(x)) and constants (default: constant, -1 for the one dynamic dim)")
-    ap.add_argument("--no-softmax-last-axis", action="store_true",
-                    help="keep rank-4 Softmax over axis 2/-2 (the reduce axis is not innermost)")
-    ap.add_argument("--no-fold-softmax-consumer", action="store_true",
-                    help="keep the Transpose after a moved softmax and the consumer's Reshape/Transpose as separate nodes")
-    ap.add_argument("--no-fold-transpose-sandwich", action="store_true",
-                    help="keep Transpose -> elementwise -> inverse Transpose sandwiches")
-    ap.add_argument("--no-fold-cast-roundtrip", action="store_true",
-                    help="keep Cast(Cast(x, FLOAT), HALF) pairs on FP16 inputs")
-    ap.add_argument("--no-add-sub-zero", action="store_true",
-                    help="keep Add(x, zeros) / Sub(x, zeros) nodes")
-    ap.add_argument("--no-eliminate-dropout", action="store_true",
-                    help="keep inference Dropout nodes")
-    ap.add_argument("--no-nop-concat-expand-pad", action="store_true",
-                    help="keep single-input Concat, no-op Expand and zero-pad Pad nodes")
-    ap.add_argument("--no-merge-slices", action="store_true",
-                    help="keep Slice->Slice pairs as they are")
-    ap.add_argument("--fold-conv-mul", action="store_true",
-                    help="accepted for compatibility; Conv -> constant Mul folding is on by default")
-    ap.add_argument("--no-collapse-conv-affine", action="store_true",
-                    help="keep decomposed affine chains after Conv (Add/Sub/Mul/Div with per-channel constants, e.g. "
-                         "BatchNormalization written as (z - mean) / sqrt(var + eps) * gamma + beta); default: one Conv")
-    ap.add_argument("--no-fold-conv-mul", action="store_true",
-                    help="keep Conv -> per-channel constant Mul nodes (the fold changes results by rounding, ~1e-6)")
-    ap.add_argument("--fold-pad-into-conv", action="store_true",
-                    help="fold a constant zero Pad into the pads of the following Conv / AveragePool / MaxPool where valid "
-                         "(default off)")
-    ap.add_argument("--slices-to-split", action="store_true",
-                    help="turn >= 3 Slices that exactly tile one axis of a tensor into one Split (default off)")
-    ap.add_argument("--site-list", metavar="FILE",
-                    help="write the sites rewritten by eliminate-dropout, add-sub-zero, nop-concat-expand-pad, merge-slices, "
-                         "slices-to-split, fold-pad-into-conv, transpose-to-reshape, collapse-layout-chains, collapse-reshapes, "
-                         "collapse-transposes, fold-conv-mul and fold-conv-add to FILE")
     ap.add_argument("--force-lazy-extdata", action="store_true",
                     help="keep external tensor data on disk regardless of size (the default engages it automatically "
                          "when the estimated inlined size exceeds %d bytes)" % LAZY_THRESHOLD_BYTES)
-    ap.add_argument("--no-castelim", action="store_true", help="disable the castelim pass (default on)")
-    ap.add_argument("--no-drop-feature-casts", action="store_true", help="disable drop-feature-casts (default on)")
-    ap.add_argument("--no-fold-attn-mask", action="store_true", help="disable fold-attn-mask (default on)")
-    ap.add_argument("--no-affine-before-transpose", action="store_true", help="disable affine-before-transpose (default on)")
-    ap.add_argument("--no-split-osa-concat", action="store_true", help="disable split-osa-concat (default on)")
-    ap.add_argument("--no-slices-to-split", action="store_true", help="disable slices-to-split (default on)")
-    ap.add_argument("--no-fold-pad-into-conv", action="store_true", help="disable fold-pad-into-conv (default on)")
-    ap.add_argument("--no-constelim", action="store_true", help="disable constelim (default on)")
-    ap.add_argument("--no-const-eval", action="store_true", help="disable constant evaluation (default on)")
-    ap.add_argument("--no-shape-algebra", action="store_true", help="disable shape algebra (default on)")
-    ap.add_argument("--disable", action="append", default=[], metavar="NAME[,NAME...]",
-                    help="disable passes by name (the --no-* switches without the prefix), comma-separated, repeatable; e.g. --disable static-gather,fold-conv-mul")
+    ap.add_argument("--disable", choices=["all"], default=None, metavar="all",
+                    help="'all' switches every pass category off (the only accepted value); per-pass names are retired, "
+                         "use the --no-<category> switches")
+    ap.add_argument("--only", action="append", default=None, metavar="CAT[,CAT...]",
+                    help="enable only the named pass categories (all others off); repeatable; combined with --no-<category> "
+                         "the result is the intersection")
+    ap.add_argument("--list-passes", action="store_true",
+                    help="print the pass registry (order, stage, fn, label, category, kind) and exit; needs no source graph")
+    ap.add_argument("--list-passes-json", action="store_true",
+                    help="like --list-passes, as JSON")
+    for _cat in _registry_categories():
+        ap.add_argument("--no-" + _cat, action="store_true")
     for _a in ap._actions:
         if _a.option_strings and _a.option_strings[0].startswith("--no-"):
             _a.help = argparse.SUPPRESS
+    ap.epilog = "pass categories (--no-<category>, --only): " + ", ".join(_registry_categories())
     args = ap.parse_args()
     return args
 
@@ -6969,31 +6798,12 @@ def _normalize_args(args):
         _root, _ext = os.path.splitext(args.src)
         args.dst = _root + ".lean" + (_ext or ".onnx")
         print("output: %s (default name)" % args.dst)
-    for _d in args.disable:
-        for _nm in _d.split(","):
-            _nm = _nm.strip()
-            if not _nm:
-                continue
-            _attr = "no_" + _nm.replace("-", "_")
-            if not hasattr(args, _attr):
-                raise SystemExit("--disable: no such pass switch: %s" % _nm)
-            setattr(args, _attr, True)
-    # default-on (owner ruling 2026-12-25): the formerly opt-in passes run unless
-    # their --no-* opt-out (or --disable) says otherwise; the legacy opt-in flags
-    # still parse but are no-ops.
-    args.castelim = not args.no_castelim
-    args.drop_feature_casts = not args.no_drop_feature_casts
-    args.fold_attn_mask = not args.no_fold_attn_mask
-    args.affine_before_transpose = not args.no_affine_before_transpose
-    args.split_osa_concat = not args.no_split_osa_concat
-    args.slices_to_split = not args.no_slices_to_split
-    args.fold_pad_into_conv = not args.no_fold_pad_into_conv
-    args.constelim = not args.no_constelim
-    args.const_eval = not args.no_const_eval
-    args.shape_algebra = not args.no_shape_algebra
+    # 0.1.4: the 20 category switches (--no-<category>, --only, --disable all) are the only pass on/off mechanism.
+    # The per-pass internal fields the guards read (args.no_<single> and the positive fields) are derived from
+    # PASS_REGISTRY category membership by _apply_categories().
+    _apply_categories(args)
     if args.shape_algebra:
         _SA_STATE["on"] = True
-    args.shapefold = args.rangefold = not args.no_fold_shape  # the merged --fold-shape switch (default on)
 
 
 
@@ -7036,209 +6846,507 @@ def _load_graph(args):
     return gr, lazy, before
 
 
+# ==== 0.1.4 table-driven dispatch: PASS_REGISTRY (from pass_registry.py) + executable dispatch data.
+# Per row: when(args) -> bool (None = always); run(gr, args, st, row); post(gr, args, st, row) runs after the
+# row whether or not its guard passed (it carries print/IO steps that sit between rows in the 0.1.3 source).
+# Functions are resolved from globals() at CALL time so the _install_pass_counters wrappers are honoured.
+_E, _F, _L = "early", "fold", "late"
+_T, _H = "transform", "housekeeping"
+
+
+def _G(name):
+    return globals()[name]
+
+
+def _x_sites(gr, a, st, row):
+    found = _G(row["fn"])(gr)
+    st["site_log"] += ["%s\t%s" % (row["label"], x) for x in found]
+    print("%s: rewrote %d sites" % (row["label"], len(found)))
+
+
+def _x_dead(gr, a, st, row):
+    print(row["label"] + ":", _G(row["fn"])(gr))
+
+
+def _x_rmdict(gr, a, st, row):
+    removed = _G(row["fn"])(gr)
+    print("%s: removed %d nodes %s" % (row["label"], sum(removed.values()), dict(sorted(removed.items()))))
+
+
+def _x_castelim(gr, a, st, row):
+    legacy_n, new_n = castelim_pass(gr, a.src, a.dst)
+    print("no-op casts: removed %d cast nodes" % legacy_n)
+    print("castelim: removed %d more cast nodes (NEW)" % new_n)
+
+
+def _x_bn(gr, a, st, row):
+    print("%s: folded %d BatchNormalization nodes" % (row["label"], 0 if a.no_fold_batchnorm else fold_batchnorm(gr)))
+
+
+def _x_feature_casts(gr, a, st, row):
+    removed, skipped = drop_feature_casts(gr, a.min_cast_elems)
+    print("drop-feature-casts: removed %d cast nodes, skipped %d" % (removed, len(skipped)))
+    for s in skipped:
+        print("  skipped (not a single-consumer round trip):", s)
+
+
+def _x_qdq_fpn(gr, a, st, row):
+    with open(a.qdq_fpn) as f:
+        amax = {k: (v["amax"] if isinstance(v, dict) else float(v)) for k, v in json.load(f).items()}
+    print("qdq-fpn: quantized %d convs" % qdq_convs(gr, amax, "/neck/fpn_convs"))
+
+
+def _x_qdq_value(gr, a, st, row):
+    t, path = a.qdq_value.split("=", 1)
+    rank = len(gr.shape(t) or [0])
+    print("qdq-value: %d tensor" % qdq_tensor(gr, t, np.load(path), axis=rank - 1))
+
+
+def _x_shapefold(gr, a, st, row):
+    n_rep, n_rounds, sf_skips, st["sf_std"] = shapefold(gr)
+    print("shapefold: replaced %d Shape nodes with initializers in %d rounds, folded %d standard nodes; remaining "
+          "Shape skips %s" % (n_rep, n_rounds, len(st["sf_std"]), dict(sorted(sf_skips.items()))))
+    if not a.rangefold:
+        gr.sf_guard = True
+
+
+def _x_fold_constants(gr, a, st, row):
+    st["std_folded"], st["ln_folded"] = fold_constants(gr)
+
+
+def _x_altloop(gr, a, st, row):
+    # ALTERNATION_LOOP: members are the rows named in row["members"] (fold_static_gather, fold_constants)
+    sg_row, fc_row = [r for r in PASS_REGISTRY if r["order"] in row["members"]]
+    for rnd in range(row["rounds"]):
+        # governed by the same internal field as the mid-table site (row 27, category constelim): disabled == no sites
+        sg = [] if a.no_static_gather else _G(sg_row["fn"])(gr)
+        if rnd == 0 or sg:
+            print(sg_row["fmt"] % (rnd + 1, len(sg)))
+        if not sg:
+            break
+        std_more = _G(fc_row["fn"])(gr)[0] if fc_row["when"](a) else []  # const-eval off: no folds, break logic intact
+        st["std_folded"] = st["std_folded"] + std_more
+        if not std_more:
+            break
+
+
+def _x_consteval(gr, a, st, row):
+    _CEV2_STATE["on"] = True
+    _CEV2_STATE["subs_dir"] = a.dst + ".cev2subs"
+    print("const-eval whitelist:", sorted(CE_OPS))
+    ce = consteval(gr)
+    print("const-eval:", dict(sorted(ce.items())))
+    print("const-eval-v2: %d region records" % len(_CEV2_STATE["records"] or []))
+
+
+def _x_constelim(gr, a, st, row):
+    ce = constelim(gr)
+    print("constelim:", dict(sorted(ce.items())))
+
+
+def _x_constelim_dead(gr, a, st, row):
+    print(row["label"] + ":", eliminate_dead(gr))
+    for k in sorted(gr.stats):
+        if k.startswith("B3a") or k.startswith("fold batches evaluated by"):
+            print("constelim: %s: %s" % (k, gr.stats[k]))
+
+
+def _x_arith(gr, a, st, row):
+    removed = arith_identities(gr)
+    print("arith-identities: removed %d nodes %s" % (sum(removed.values()), dict(sorted(removed.items()))))
+
+
+def _x_unique_names(gr, a, st, row):
+    ren = unique_node_names(gr.nodes)
+    if ren:
+        print("unique-node-names: renamed %d duplicate node names" % ren)
+
+
+def _x_initdedup(gr, a, st, row):
+    _dst = collections.Counter()
+    initdedup(gr, _dst, skip_dead=True)
+    print("dedup-initializers: %s" % dict(_dst))
+
+
+def _p_site_list(gr, a, st, row):
+    _DEBUG_STATE["sites"] = list(st["site_log"])
+
+
+def _p_constant_fold(gr, a, st, row):
+    print("constant-fold: folded %d standard nodes" % len(st["std_folded"]))
+
+
+def _p_refusals(gr, a, st, row):
+    print("constant-fold: random-op refusals %s" % dict(sorted((k, v) for k, v in gr.stats.items() if k.startswith("skipped: random op "))))
+    if a.rangefold:
+        print("rangefold: skipped %s" % dict(sorted(gr.rangefold_skips.items())))
+
+
+def _p_fold_list(gr, a, st, row):
+    _DEBUG_STATE["folds"] = {"std": list(st["sf_std"] + st["std_folded"]), "ln": list(st["ln_folded"])}
+
+
+def _p_finalize(gr, a, st, row):
+    print("nodes: %d -> %d" % (st["before"], len(gr.g.node)))
+    ops = collections.Counter(n.op_type for n in gr.g.node)
+
+
+def _x_residue(gr, a, st, row):
+    _res = _const_residue(gr.g)
+    _rh = collections.Counter(n.op_type for n in _res)
+    print("const-residue: %d %s" % (len(_res), dict(_rh.most_common(8))))
+
+
+def _r(order, stage, fn, label, category, kind, guard, notes="", when=None, run=None, post=None, **extra):
+    d = dict(stage=stage, order=order, fn=fn, label=label, category=category,
+             kind=kind, guard=guard, notes=notes, when=when, run=run, post=post)
+    d.update(extra)
+    return d
+
+
+PASS_REGISTRY = [
+    # ---------------------------------------------------------------- early
+    _r(1, _E, "castelim_pass", "castelim", "castelim", _T, "args.castelim",
+       when=lambda a: a.castelim, run=_x_castelim),
+    _r(2, _E, "drop_noop_casts", "no-op casts", None, _H, "not args.castelim",
+       when=lambda a: not a.castelim,
+       run=lambda gr, a, st, row: print("no-op casts: removed %d cast nodes" % drop_noop_casts(gr))),
+    _r(3, _E, "fold_batchnorm", "fold-batchnorm", "fold-batchnorm", _T, "ternary args.no_fold_batchnorm",
+       run=_x_bn),
+    _r(4, _E, "drop_feature_casts", "drop-feature-casts", "castelim", _T, "args.drop_feature_casts",
+       when=lambda a: a.drop_feature_casts, run=_x_feature_casts),
+    _r(5, _E, "fold_attn_mask", "fold-attn-mask", "fold-attn-mask", _T, "args.fold_attn_mask",
+       when=lambda a: a.fold_attn_mask,
+       run=lambda gr, a, st, row: print("fold-attn-mask: folded %d attention blocks" % fold_attn_mask(gr))),
+    _r(7, _E, "transpose_through_unary", "transpose-through-unary", "collapse-transposes", _T,
+       "not args.no_transpose_through_unary",
+       when=lambda a: not a.no_transpose_through_unary,
+       run=lambda gr, a, st, row: print("transpose-through-unary: removed %d Transpose pairs" % transpose_through_unary(gr))),
+    _r(8, _E, "concat_through_unsqueeze", "concat-through-unsqueeze", "broadcast-concat", _T,
+       "not args.no_broadcast_concat and not args.no_concat_through_unsqueeze",
+       when=lambda a: not a.no_broadcast_concat and not a.no_concat_through_unsqueeze,
+       run=lambda gr, a, st, row: print("concat-through-unsqueeze: rewrote %d Concat nodes" % concat_through_unsqueeze(gr))),
+    _r(9, _E, "broadcast_concat", "broadcast-concat", "broadcast-concat", _T, "not args.no_broadcast_concat",
+       when=lambda a: not a.no_broadcast_concat,
+       run=lambda gr, a, st, row: print("broadcast-concat: rewrote %d Concat nodes" % broadcast_concat(gr, a.min_concat_inputs))),
+    _r(10, _E, "affine_before_transpose", "affine-before-transpose", "collapse-layout-chains", _T,
+       "args.affine_before_transpose",
+       when=lambda a: a.affine_before_transpose,
+       run=lambda gr, a, st, row: print("affine-before-transpose: moved %d affines" % affine_before_transpose(gr))),
+    _r(11, _E, "project_points_direct", "project-points-direct", "project-points-direct", _T,
+       "not args.no_project_points_direct",
+       when=lambda a: not a.no_project_points_direct,
+       run=lambda gr, a, st, row: print("project-points-direct: rewrote %d projections" % project_points_direct(gr))),
+    _r(12, _E, "rescale_projection_gemms", "rescale-projection-gemms", "project-points-direct", _T, "always",
+       run=lambda gr, a, st, row: print("rescale-projection-gemms: scaled %d GEMM inputs by 0.25" % rescale_projection_gemms(gr))),
+    _r(13, _E, "drop_identity", "drop-identity", "drop-identity", _T, "not args.no_drop_identity",
+       when=lambda a: not a.no_drop_identity,
+       run=lambda gr, a, st, row: print("drop-identity: removed %d Identity nodes" % drop_identity(gr))),
+    _r(14, _E, "expand_to_matmul", "expand-to-matmul", "merge-parallel-matmul", _T, "not args.no_expand_to_matmul",
+       when=lambda a: not a.no_expand_to_matmul,
+       run=lambda gr, a, st, row: print("expand-to-matmul: rewrote %d Expand nodes" % expand_to_matmul(gr))),
+    _r(15, _E, "split_osa_concat", "split-osa-concat", "broadcast-concat", _T, "args.split_osa_concat",
+       when=lambda a: a.split_osa_concat,
+       run=lambda gr, a, st, row: print("split-osa-concat: split %d concats" % split_osa_concat(gr))),
+    _r(16, _E, "qdq_convs", "qdq-fpn", None, _T, "args.qdq_fpn",
+       when=lambda a: a.qdq_fpn, run=_x_qdq_fpn),
+    _r(17, _E, "qdq_tensor", "qdq-value", None, _T, "args.qdq_value",
+       when=lambda a: a.qdq_value, run=_x_qdq_value),
+    _r(18, _E, "cse_layout", "cse-before-merge", "cse-before-merge", _T, "not args.no_cse_before_merge",
+       when=lambda a: not a.no_cse_before_merge,
+       run=lambda gr, a, st, row: print("cse-before-merge: removed %s" % dict(cse_layout(gr)))),
+    # mid-table (skip-flag semantics: the row runs when `when` -- the negated skip expression -- holds)
+    _r(19, _E, "eliminate_dropout", "eliminate-dropout", "drop-identity", _T, "table args.no_eliminate_dropout",
+       when=lambda a: not a.no_eliminate_dropout, run=_x_sites),
+    _r(20, _E, "add_sub_zero", "add-sub-zero", "arith-identities", _T, "table args.no_add_sub_zero",
+       when=lambda a: not a.no_add_sub_zero, run=_x_sites),
+    _r(21, _E, "fold_cast_roundtrip", "fold-cast-roundtrip", "castelim", _T, "table args.no_fold_cast_roundtrip",
+       when=lambda a: not a.no_fold_cast_roundtrip, run=_x_sites),
+    _r(22, _E, "fold_transpose_sandwich", "fold-transpose-sandwich", "collapse-transposes", _T,
+       "table args.no_fold_transpose_sandwich",
+       when=lambda a: not a.no_fold_transpose_sandwich, run=_x_sites),
+    _r(23, _E, "softmax_last_axis", "softmax-last-axis", "fold-softmax-consumer", _T,
+       "table args.no_softmax_last_axis",
+       when=lambda a: not a.no_softmax_last_axis, run=_x_sites),
+    _r(24, _E, "fold_shape_reshape", "fold-shape-reshape", "fold-shape-reshape", _T,
+       "table args.no_fold_shape_reshape",
+       when=lambda a: not a.no_fold_shape_reshape, run=_x_sites),
+    _r(25, _E, "merge_sibling_slices", "merge-sibling-slices", "merge-slices", _T,
+       "table args.no_merge_sibling_slices",
+       when=lambda a: not a.no_merge_sibling_slices, run=_x_sites),
+    _r(26, _E, "fold_softmax_consumer", "fold-softmax-consumer", "fold-softmax-consumer", _T,
+       "table args.no_fold_softmax_consumer",
+       when=lambda a: not a.no_fold_softmax_consumer, run=_x_sites),
+    _r(27, _E, "fold_static_gather", "fold-static-gather", "constelim", _T, "table args.no_static_gather",
+       when=lambda a: not a.no_static_gather, run=_x_sites),
+    _r(28, _E, "drop_relu_before_clip", "drop-relu-before-clip", "drop-identity", _T,
+       "table args.no_drop_relu_before_clip",
+       when=lambda a: not a.no_drop_relu_before_clip, run=_x_sites),
+    _r(29, _E, "constants_to_initializers", "constants-to-initializers", "constelim", _T,
+       "table args.no_constants_to_initializers",
+       when=lambda a: not a.no_constants_to_initializers, run=_x_sites),
+    _r(30, _E, "merge_parallel_matmul", "merge-parallel-matmul", "merge-parallel-matmul", _T,
+       "table args.no_merge_parallel_matmul",
+       when=lambda a: not a.no_merge_parallel_matmul, run=_x_sites),
+    _r(31, _E, "matmul_add_to_gemm", "matmul-add-gemm", "merge-parallel-matmul", _T, "table args.no_matmul_add_gemm",
+       when=lambda a: not a.no_matmul_add_gemm, run=_x_sites),
+    _r(32, _E, "fold_reshape_zero_copy", "fold-reshape-zero-copy", "collapse-reshapes", _T,
+       "table args.no_reshape_zero_copy",
+       when=lambda a: not a.no_reshape_zero_copy, run=_x_sites),
+    _r(33, _E, "nop_concat_expand_pad", "nop-concat-expand-pad", "broadcast-concat", _T,
+       "table args.no_nop_concat_expand_pad",
+       when=lambda a: not a.no_nop_concat_expand_pad, run=_x_sites),
+    _r(34, _E, "merge_slices", "merge-slices", "merge-slices", _T, "table args.no_merge_slices",
+       when=lambda a: not a.no_merge_slices, run=_x_sites),
+    _r(35, _E, "slices_to_split", "slices-to-split", "merge-slices", _T, "table not args.slices_to_split",
+       when=lambda a: not (not a.slices_to_split), run=_x_sites),
+    _r(36, _E, "fold_pad_into_conv", "fold-pad-into-conv", "fold-conv-mul", _T, "table not args.fold_pad_into_conv",
+       when=lambda a: not (not a.fold_pad_into_conv), run=_x_sites),
+    _r(37, _E, "transpose_to_reshape", "transpose-to-reshape", "collapse-reshapes", _T,
+       "table args.no_transpose_to_reshape",
+       when=lambda a: not a.no_transpose_to_reshape, run=_x_sites),
+    _r(38, _E, "collapse_layout_chains", "collapse-layout-chains", "collapse-layout-chains", _T,
+       "table args.no_collapse_layout_chains",
+       when=lambda a: not a.no_collapse_layout_chains, run=_x_sites),
+    _r(39, _E, "collapse_unsqueeze_chains", "collapse-unsqueeze-chains", "broadcast-concat", _T,
+       "table args.no_collapse_unsqueeze",
+       when=lambda a: not a.no_collapse_unsqueeze, run=_x_sites),
+    _r(40, _E, "collapse_reshapes", "collapse-reshapes", "collapse-reshapes", _T, "table args.no_collapse_reshapes",
+       when=lambda a: not a.no_collapse_reshapes, run=_x_sites),
+    _r(41, _E, "collapse_transposes", "collapse-transposes", "collapse-transposes", _T,
+       "table args.no_collapse_transposes",
+       when=lambda a: not a.no_collapse_transposes, run=_x_sites),
+    _r(42, _E, "fold_conv_mul", "fold-conv-mul", "fold-conv-mul", _T, "table args.no_fold_conv_mul",
+       when=lambda a: not a.no_fold_conv_mul, run=_x_sites),
+    _r(43, _E, "fold_conv_add", "fold-conv-add", "fold-conv-mul", _T, "table args.no_fold_conv_add",
+       when=lambda a: not a.no_fold_conv_add, run=_x_sites, post=_p_site_list),
+    _r(44, _E, "eliminate_dead", "dead nodes removed", None, _H, "always", run=_x_dead),
+    _r(45, _E, "cse_layout", "cse-layout", None, _H, "always", run=_x_rmdict),
+    _r(46, _E, "cse_generic", "cse-generic", None, _H, "always", run=_x_rmdict),
+    _r(47, _E, "eliminate_nops", "nop-elimination", None, _H, "always", run=_x_rmdict),
+    _r(48, _E, "eliminate_dead", "dead nodes removed after nop-elimination", None, _H, "always", run=_x_dead),
+    # ---------------------------------------------------------------- fold
+    _r(49, _F, "shapefold", "shapefold", "shape-algebra", _T, "args.shapefold or args.rangefold",
+       when=lambda a: a.shapefold or a.rangefold, run=_x_shapefold),
+    _r(50, _F, "fold_scalar_mul_into_weight", "fold-scalar-mul", "fold-conv-mul", _T,
+       "not args.no_fold_scalar_mul",
+       when=lambda a: not a.no_fold_scalar_mul,
+       run=lambda gr, a, st, row: print("fold-scalar-mul: folded %d scalar Mul nodes into linear-layer weights" % len(fold_scalar_mul_into_weight(gr)))),
+    _r(51, _F, "upsample_to_resize", "upsample-resize", "safety-rewrites", _T, "not args.no_safety_rewrites",
+       when=lambda a: not a.no_safety_rewrites,
+       run=lambda gr, a, st, row: print("upsample-resize: rewrote %d Upsample nodes to Resize" % upsample_to_resize(gr))),
+    _r(52, _F, "pow_to_square", "pow-square", "safety-rewrites", _T, "not args.no_safety_rewrites",
+       when=lambda a: not a.no_safety_rewrites,
+       run=lambda gr, a, st, row: print("pow-square: rewrote %d Pow(x,2) nodes to Mul(x,x)" % pow_to_square(gr))),
+    _r(53, _F, "fold_training_batchnorm", "fold-training-batchnorm", "fold-batchnorm", _T,
+       "not args.no_fold_training_batchnorm",
+       when=lambda a: not a.no_fold_training_batchnorm,
+       run=lambda gr, a, st, row: print("fold-training-batchnorm: folded %d constant-input training-mode BatchNormalization nodes" % len(fold_training_batchnorm(gr)))),
+    _r(54, _F, "fold_constants", "constant-fold", "const-eval", _T, "always", run=_x_fold_constants),
+    _r(55, _F, "fold_static_if", "fold-static-if", "const-eval", _T, "always",
+       run=lambda gr, a, st, row: print("fold-static-if: resolved %d If nodes" % fold_static_if(gr))),
+    _r(56, _F, "compose_reshapes", "compose-reshapes", "collapse-reshapes", _T, "always",
+       run=lambda gr, a, st, row: compose_reshapes(gr), post=_p_constant_fold),
+    _r(57, _F, "fold_batchnorm", "fold-batchnorm (after constant folding)", "fold-batchnorm", _T,
+       "ternary args.no_fold_batchnorm", run=_x_bn),
+    _r(58, _F, "ALTERNATION_LOOP", "fold-static-gather/constant-fold alternation", None, _H, "always",
+       run=_x_altloop, members=(59, 60), rounds=4),
+    _r(59, _F, "fold_static_gather", "fold-static-gather (round N after constant folding)", "constelim", _T,
+       "always", loop_member=58,
+       fmt="fold-static-gather (round %d after constant folding): rewrote %d sites"),
+    _r(60, _F, "fold_constants", "constant-fold", "const-eval", _T, "always", loop_member=58),
+    _r(61, _F, "reshape_dynamic_dim", "reshape-dynamic-dim", None, _T, "args.reshape_dynamic_dim",
+       when=lambda a: a.reshape_dynamic_dim,
+       run=lambda gr, a, st, row: print("reshape-dynamic-dim: rewrote %d Reshapes" % len(reshape_dynamic_dim(gr)))),
+    _r(62, _F, "canonicalize_reshape_spec", "canonicalize-reshape-spec", "fold-shape-reshape", _T,
+       "not args.no_canonicalize_reshape_spec",
+       when=lambda a: not a.no_canonicalize_reshape_spec,
+       run=lambda gr, a, st, row: print("canonicalize-reshape-spec: rewrote %d Reshapes" % len(canonicalize_reshape_spec(gr)))),
+    _r(63, _F, "eliminate_identity_reshape_flatten", "identity-reshape-flatten", "collapse-reshapes", _T,
+       'not getattr(args, "no_identity_reshape_flatten", False)',
+       when=lambda a: not getattr(a, "no_identity_reshape_flatten", False),
+       run=lambda gr, a, st, row: print("identity-reshape-flatten: removed %d identity Reshape/Flatten nodes" % len(eliminate_identity_reshape_flatten(gr)))),
+    _r(64, _F, "drop_output_noops", "drop-output-noops", "drop-identity", _T,
+       'not getattr(args, "no_drop_output_noops", False)',
+       when=lambda a: not getattr(a, "no_drop_output_noops", False),
+       run=lambda gr, a, st, row: print("drop-output-noops: removed %d output-bound no-op nodes" % drop_output_noops(gr)),
+       post=_p_refusals),
+    _r(65, _F, "arith_identities", "arith-identities", "arith-identities", _T, "not args.no_arith_identities",
+       when=lambda a: not a.no_arith_identities, run=_x_arith),
+    _r(66, _F, "eliminate_dead", "dead nodes removed after constant-fold", None, _H, "always", run=_x_dead),
+    _r(67, _F, "dedup_fixpoint", "fold dedup fixpoint", "shape-algebra", _T, "args.shapefold or args.rangefold",
+       when=lambda a: a.shapefold or a.rangefold,
+       run=lambda gr, a, st, row: print("fold dedup fixpoint: %d changing rounds" % dedup_fixpoint(gr))),
+    _r(68, _F, "constelim", "constelim", "constelim", _T, "args.constelim",
+       when=lambda a: a.constelim, run=_x_constelim),
+    _r(69, _F, "eliminate_dead", "dead nodes removed after constelim", None, _H, "args.constelim",
+       when=lambda a: a.constelim, run=_x_constelim_dead),
+    _r(70, _F, "consteval", "const-eval", "const-eval", _T, "args.const_eval",
+       when=lambda a: a.const_eval, run=_x_consteval),
+    _r(71, _F, "eliminate_dead", "dead nodes removed after const-eval", None, _H, "args.const_eval",
+       when=lambda a: a.const_eval, run=_x_dead),
+    # ---------------------------------------------------------------- late
+    _r(72, _L, "collapse_conv_affine_chain", "collapse-conv-affine", "fold-batchnorm", _T,
+       "not args.no_collapse_conv_affine",
+       when=lambda a: not a.no_collapse_conv_affine,
+       run=lambda gr, a, st, row: print("collapse-conv-affine: collapsed %d Conv -> per-channel affine chains into one Conv" % len(collapse_conv_affine_chain(gr)))),
+    _r(73, _L, "fold_conv_mul", "fold-conv-mul (late)", "fold-conv-mul", _T, "not args.no_fold_conv_mul",
+       when=lambda a: not a.no_fold_conv_mul,
+       run=lambda gr, a, st, row: print("fold-conv-mul (late): folded %d Mul nodes" % len(fold_conv_mul(gr)))),
+    _r(74, _L, "fold_affine_through_relu", "fold-affine-through-relu", "fold-batchnorm", _T,
+       "not args.no_fold_affine_through_relu",
+       when=lambda a: not a.no_fold_affine_through_relu,
+       run=lambda gr, a, st, row: print("fold-affine-through-relu: rewrote %d sites" % len(fold_affine_through_relu(gr)))),
+    _r(75, _L, "fold_conv_add", "fold-conv-add (late)", "fold-conv-mul", _T, "ternary args.no_fold_conv_add",
+       run=lambda gr, a, st, row: print("fold-conv-add (late): folded %d Add nodes" % len([] if a.no_fold_conv_add else fold_conv_add(gr)))),
+    _r(76, _L, "_subgraph_clean", "subgraph-clean", "cse-before-merge", _T, "not args.no_subgraph_clean",
+       when=lambda a: not a.no_subgraph_clean,
+       run=lambda gr, a, st, row: print("subgraph-clean: %d body Constants -> initializers, %d no-op body Casts removed" % _subgraph_clean(gr.nodes)),
+       post=_p_fold_list),
+    _r(77, _L, "drop_identity_split", "drop-identity-split", "drop-identity", _T,
+       "not args.no_drop_identity_split",
+       when=lambda a: not a.no_drop_identity_split,
+       run=lambda gr, a, st, row: print("drop-identity-split: removed %d single-output Split nodes" % drop_identity_split(gr))),
+    _r(78, _L, "transpose_to_reshape", "transpose-to-reshape (late)", "collapse-reshapes", _T,
+       "not args.no_transpose_to_reshape",
+       when=lambda a: not a.no_transpose_to_reshape,
+       run=lambda gr, a, st, row: print("transpose-to-reshape (late): rewrote %d sites" % len(transpose_to_reshape(gr)))),
+    _r(79, _L, "unique_node_names", "unique-node-names", "cse-before-merge", _T, "not args.no_unique_node_names",
+       when=lambda a: not a.no_unique_node_names, run=_x_unique_names),
+    _r(80, _L, "initdedup", "dedup-initializers", "cse-before-merge", _T, "not args.no_dedup_initializers",
+       when=lambda a: not a.no_dedup_initializers, run=_x_initdedup),
+    _r(81, _L, "finalize", "finalize", None, _H, "always",
+       run=lambda gr, a, st, row: finalize(gr), post=_p_finalize),
+    _r(82, _L, "_const_residue", "const-residue", None, _H, "always", run=_x_residue),
+    _r(83, _L, "_identity_pass", "identity", None, _H, "always",
+       run=lambda gr, a, st, row: print("identity: mul-one %d, reducesum-unsqueeze %d" % _identity_pass(gr))),
+]
+
+
+# ---- 0.1.4 CLI layer: pass categories derived from PASS_REGISTRY ----
+# A row's category is its registry "category". The internal per-pass fields a category governs are NOT listed by
+# hand: they are read off the rows' guard text (args.no_<single> skip-flags -> True when the category is off;
+# positive fields such as args.castelim / args.shapefold -> False when it is off).
+# The one supplement: fields read outside any registry guard (shape_algebra, read by _normalize_args/_save_and_check).
+_CATEGORY_EXTRA_POS_FIELDS = {"shape-algebra": ("shape_algebra",)}
+
+
+def _registry_categories():
+    seen = []
+    for r in PASS_REGISTRY:
+        if r["category"] and r["category"] not in seen:
+            seen.append(r["category"])
+    return seen
+
+
+def _gate_always_rows():
+    # Rows with guard "always" and a category have no per-pass field for _apply_categories to clear; give them a
+    # `when` that consults the derived set args.cats_off (written by _apply_categories). Derived from each row's own
+    # registry category -- no member list. Default arguments: cats_off is empty, so the row runs as before.
+    for r in PASS_REGISTRY:
+        if r["guard"] == "always" and r["category"] and r["when"] is None:
+            r["when"] = (lambda c: lambda a: c not in getattr(a, "cats_off", ()))(r["category"])
+            r["guard"] = "category %s on" % r["category"]
+
+
+_gate_always_rows()
+
+
+def _category_fields():
+    import re as _re
+    pat = _re.compile(r'(?:\bargs\.|getattr\(args, ")([A-Za-z_]\w*)')
+    out = {c: ([], []) for c in _registry_categories()}
+    owner = {}
+    for r in PASS_REGISTRY:
+        c = r["category"]
+        if not c:
+            continue
+        for f in pat.findall(r["guard"]):
+            if owner.setdefault(f, c) != c:
+                raise SystemExit("registry: field %s governed by two categories (%s, %s)" % (f, owner[f], c))
+            lst = out[c][0] if f.startswith("no_") else out[c][1]
+            if f not in lst:
+                lst.append(f)
+    for c, extra in _CATEGORY_EXTRA_POS_FIELDS.items():
+        for f in extra:
+            if f not in out[c][1]:
+                out[c][1].append(f)
+    return out
+
+
+def _apply_categories(args):
+    cats = _registry_categories()
+    fields = _category_fields()
+    off = {c for c in cats if getattr(args, "no_" + c.replace("-", "_"))}
+    if args.only is not None:
+        only = set()
+        for v in args.only:
+            for nm in v.split(","):
+                nm = nm.strip()
+                if not nm:
+                    continue
+                if nm not in cats:
+                    raise SystemExit("--only: no such category: %s (categories: %s)" % (nm, ", ".join(cats)))
+                only.add(nm)
+        if not only:
+            raise SystemExit("--only: no category named")
+        off |= set(cats) - only
+    if args.disable == "all":
+        off = set(cats)
+    if args.only is not None or args.disable:
+        print("categories enabled: %s" % (", ".join(c for c in cats if c not in off) or "(none)"))
+        print("categories disabled: %s" % (", ".join(c for c in cats if c in off) or "(none)"))
+    args.cats_off = frozenset(off)
+    for c in cats:
+        setattr(args, "no_" + c.replace("-", "_"), c in off)
+        for f in fields[c][0]:
+            setattr(args, f, c in off)
+        for f in fields[c][1]:
+            setattr(args, f, c not in off)
+
+
+def _registry_listing():
+    return [dict(order=r["order"], stage=r["stage"], fn=r["fn"], label=r["label"], category=r["category"],
+                 kind=r["kind"]) for r in PASS_REGISTRY]
+
+
+def _print_registry(as_json):
+    rows = _registry_listing()
+    if as_json:
+        print(json.dumps(rows, indent=1))
+        return
+    print("\t".join(("order", "stage", "fn", "label", "category", "kind")))
+    for d in rows:
+        print("\t".join(str(d[k]) if d[k] is not None else "-" for k in ("order", "stage", "fn", "label", "category", "kind")))
+
+
+def _dispatch_stage(stage, gr, args, st):
+    for row in PASS_REGISTRY:
+        if row["stage"] != stage or "loop_member" in row:
+            continue
+        if row["when"] is None or row["when"](args):
+            row["run"](gr, args, st, row)
+        if row["post"] is not None:
+            row["post"](gr, args, st, row)
+
+
+
 def _run_early_passes(gr, args):
-    if args.castelim:
-        legacy_n, new_n = castelim_pass(gr, args.src, args.dst)
-        print("no-op casts: removed %d cast nodes" % legacy_n)
-        print("castelim: removed %d more cast nodes (NEW)" % new_n)
-    else:
-        print("no-op casts: removed %d cast nodes" % drop_noop_casts(gr))
-    print("fold-batchnorm: folded %d BatchNormalization nodes" % (0 if args.no_fold_batchnorm else fold_batchnorm(gr)))
-    if args.drop_feature_casts:
-        removed, skipped = drop_feature_casts(gr, args.min_cast_elems)
-        print("drop-feature-casts: removed %d cast nodes, skipped %d" % (removed, len(skipped)))
-        for s in skipped:
-            print("  skipped (not a single-consumer round trip):", s)
-    if args.fold_attn_mask:
-        print("fold-attn-mask: folded %d attention blocks" % fold_attn_mask(gr))
-    mm2conv_sites = 0
-    if not args.no_matmul_to_conv:
-        mm2conv_sites = matmul_to_conv(gr, args.min_conv_rows)
-    if not args.no_transpose_through_unary:
-        print("transpose-through-unary: removed %d Transpose pairs" % transpose_through_unary(gr))
-    if not args.no_broadcast_concat:
-        if not args.no_concat_through_unsqueeze:
-            print("concat-through-unsqueeze: rewrote %d Concat nodes" % concat_through_unsqueeze(gr))
-        print("broadcast-concat: rewrote %d Concat nodes" % broadcast_concat(gr, args.min_concat_inputs))
-    if args.affine_before_transpose:
-        print("affine-before-transpose: moved %d affines" % affine_before_transpose(gr))
-    if not args.no_project_points_direct:
-        print("project-points-direct: rewrote %d projections" % project_points_direct(gr))
-    print("rescale-projection-gemms: scaled %d GEMM inputs by 0.25" % rescale_projection_gemms(gr))
-    if not args.no_drop_identity:
-        print("drop-identity: removed %d Identity nodes" % drop_identity(gr))
-    if not args.no_expand_to_matmul:
-        print("expand-to-matmul: rewrote %d Expand nodes" % expand_to_matmul(gr))
-    if args.split_osa_concat:
-        print("split-osa-concat: split %d concats" % split_osa_concat(gr))
-    if args.qdq_fpn:
-        with open(args.qdq_fpn) as f:
-            amax = {k: (v["amax"] if isinstance(v, dict) else float(v)) for k, v in json.load(f).items()}
-        print("qdq-fpn: quantized %d convs" % qdq_convs(gr, amax, "/neck/fpn_convs"))
-    if args.qdq_value:
-        t, path = args.qdq_value.split("=", 1)
-        rank = len(gr.shape(t) or [0])
-        print("qdq-value: %d tensor" % qdq_tensor(gr, t, np.load(path), axis=rank - 1))
-    site_log = []
-    if not args.no_cse_before_merge:
-        print("cse-before-merge: removed %s" % dict(cse_layout(gr)))
-    for flag, label, fn in ((args.no_eliminate_dropout, "eliminate-dropout", eliminate_dropout),
-                            (args.no_add_sub_zero, "add-sub-zero", add_sub_zero),
-                            (args.no_fold_cast_roundtrip, "fold-cast-roundtrip", fold_cast_roundtrip),
-                            (args.no_fold_transpose_sandwich, "fold-transpose-sandwich", fold_transpose_sandwich),
-                            (args.no_softmax_last_axis, "softmax-last-axis", softmax_last_axis),
-                            (args.no_fold_shape_reshape, "fold-shape-reshape", fold_shape_reshape),
-                            (args.no_merge_sibling_slices, "merge-sibling-slices", merge_sibling_slices),
-                            (args.no_fold_softmax_consumer, "fold-softmax-consumer", fold_softmax_consumer),
-                            (args.no_static_gather, "fold-static-gather", fold_static_gather),
-                            (args.no_drop_relu_before_clip, "drop-relu-before-clip", drop_relu_before_clip),
-                            (args.no_constants_to_initializers, "constants-to-initializers", constants_to_initializers),
-                            (args.no_merge_parallel_matmul, "merge-parallel-matmul", merge_parallel_matmul),
-                            (args.no_matmul_add_gemm, "matmul-add-gemm", matmul_add_to_gemm),
-                            (args.no_reshape_zero_copy, "fold-reshape-zero-copy", fold_reshape_zero_copy),
-                            (args.no_nop_concat_expand_pad, "nop-concat-expand-pad", nop_concat_expand_pad),
-                            (args.no_merge_slices, "merge-slices", merge_slices),
-                            (not args.slices_to_split, "slices-to-split", slices_to_split),
-                            (not args.fold_pad_into_conv, "fold-pad-into-conv", fold_pad_into_conv),
-                            (args.no_transpose_to_reshape, "transpose-to-reshape", transpose_to_reshape),
-                            (args.no_collapse_layout_chains, "collapse-layout-chains", collapse_layout_chains),
-                            (args.no_collapse_unsqueeze, "collapse-unsqueeze-chains", collapse_unsqueeze_chains),
-                            (args.no_collapse_reshapes, "collapse-reshapes", collapse_reshapes),
-                            (args.no_collapse_transposes, "collapse-transposes", collapse_transposes),
-                            (args.no_fold_conv_mul, "fold-conv-mul", fold_conv_mul),
-                            (args.no_fold_conv_add, "fold-conv-add", fold_conv_add)):
-        if not flag:
-            found = fn(gr)
-            site_log += ["%s\t%s" % (label, x) for x in found]
-            print("%s: rewrote %d sites" % (label, len(found)))
-    if args.site_list:
-        with open(args.site_list, "w") as f:
-            f.write("".join(x + "\n" for x in site_log))
-    print("dead nodes removed:", eliminate_dead(gr))
-    for name, fn in (("cse-layout", cse_layout), ("cse-generic", cse_generic), ("nop-elimination", eliminate_nops)):
-        removed = fn(gr)
-        print("%s: removed %d nodes %s" % (name, sum(removed.values()), dict(sorted(removed.items()))))
-    print("dead nodes removed after nop-elimination:", eliminate_dead(gr))
-    return mm2conv_sites
+    st = {"site_log": []}
+    _dispatch_stage(_E, gr, args, st)
 
 
 def _run_fold_passes(gr, args):
     if args.constelim:
         gr.b3a = True
-    sf_std = []
-    if args.shapefold or args.rangefold:
-        n_rep, n_rounds, sf_skips, sf_std = shapefold(gr)
-        print("shapefold: replaced %d Shape nodes with initializers in %d rounds, folded %d standard nodes; remaining "
-              "Shape skips %s" % (n_rep, n_rounds, len(sf_std), dict(sorted(sf_skips.items()))))
-        if not args.rangefold:
-            gr.sf_guard = True
-    if not args.no_fold_scalar_mul:
-        smul = fold_scalar_mul_into_weight(gr)
-        print("fold-scalar-mul: folded %d scalar Mul nodes into linear-layer weights" % len(smul))
-    if not args.no_safety_rewrites:
-        print("upsample-resize: rewrote %d Upsample nodes to Resize" % upsample_to_resize(gr))
-        print("pow-square: rewrote %d Pow(x,2) nodes to Mul(x,x)" % pow_to_square(gr))
-    if not args.no_fold_training_batchnorm:
-        tbn = fold_training_batchnorm(gr)
-        print("fold-training-batchnorm: folded %d constant-input training-mode BatchNormalization nodes" % len(tbn))
-    std_folded, ln_folded = fold_constants(gr)
-    print("fold-static-if: resolved %d If nodes" % fold_static_if(gr))
-    compose_reshapes(gr)
-    print("constant-fold: folded %d standard nodes" % len(std_folded))
-    # BatchNorm parameters that were ConstantOfShape / Shape-derived only become initializers here: fold again
-    print("fold-batchnorm (after constant folding): folded %d BatchNormalization nodes" % (0 if args.no_fold_batchnorm else fold_batchnorm(gr)))
-    # Shape nodes that later passes expose (or whose inputs they make static) are folded in a second round
-    for rnd in range(4):  # static Shape folds and constant folds feed each other: alternate until neither changes
-        sg = fold_static_gather(gr)
-        if rnd == 0 or sg:
-            print("fold-static-gather (round %d after constant folding): rewrote %d sites" % (rnd + 1, len(sg)))
-        if not sg:
-            break
-        std_more, _ = fold_constants(gr)
-        std_folded = std_folded + std_more
-        if not std_more:
-            break
-    if args.reshape_dynamic_dim:
-        print("reshape-dynamic-dim: rewrote %d Reshapes" % len(reshape_dynamic_dim(gr)))
-    if not args.no_canonicalize_reshape_spec:
-        print("canonicalize-reshape-spec: rewrote %d Reshapes" % len(canonicalize_reshape_spec(gr)))
-    if not getattr(args, "no_identity_reshape_flatten", False):
-        print("identity-reshape-flatten: removed %d identity Reshape/Flatten nodes" % len(eliminate_identity_reshape_flatten(gr)))
-    if not getattr(args, "no_drop_output_noops", False):
-        print("drop-output-noops: removed %d output-bound no-op nodes" % drop_output_noops(gr))
-    print("constant-fold: random-op refusals %s" % dict(sorted((k, v) for k, v in gr.stats.items() if k.startswith("skipped: random op "))))
-    if args.rangefold:
-        print("rangefold: skipped %s" % dict(sorted(gr.rangefold_skips.items())))
-    if not args.no_arith_identities:
-        removed = arith_identities(gr)
-        print("arith-identities: removed %d nodes %s" % (sum(removed.values()), dict(sorted(removed.items()))))
-    print("dead nodes removed after constant-fold:", eliminate_dead(gr))
-    if args.shapefold or args.rangefold:
-        print("fold dedup fixpoint: %d changing rounds" % dedup_fixpoint(gr))
-    if args.constelim:
-        ce = constelim(gr)
-        print("constelim:", dict(sorted(ce.items())))
-        print("dead nodes removed after constelim:", eliminate_dead(gr))
-        for k in sorted(gr.stats):
-            if k.startswith("B3a") or k.startswith("fold batches evaluated by"):
-                print("constelim: %s: %s" % (k, gr.stats[k]))
-    if args.const_eval:
-        if args.const_eval:
-            _CEV2_STATE["on"] = True
-            _CEV2_STATE["subs_dir"] = args.dst + ".cev2subs"
-        print("const-eval whitelist:", sorted(CE_OPS))
-        ce = consteval(gr)
-        print("const-eval:", dict(sorted(ce.items())))
-        if args.const_eval:
-            with open(args.dst + ".cev2_regions.json", "w") as f:
-                json.dump(_CEV2_STATE["records"] or [], f, indent=1)
-            print("const-eval-v2: %d region records -> %s" % (
-                len(_CEV2_STATE["records"] or []), args.dst + ".cev2_regions.json"))
-        print("dead nodes removed after const-eval:", eliminate_dead(gr))
-    return sf_std, std_folded, ln_folded
+    st = {"sf_std": [], "std_folded": [], "ln_folded": []}
+    _dispatch_stage(_F, gr, args, st)
+    return st["sf_std"], st["std_folded"], st["ln_folded"]
 
 
-def _run_late_passes(gr, args, before, mm2conv_sites, sf_std, std_folded, ln_folded):
-    # late affine folds: the BatchNorm / constant folding above can expose Conv -> Mul -> Add chains that the early
-    # passes never saw (densenet, DD3D FNC). Both are rounding-level, like ORT's ConvMul / ConvAdd fusions.
-    if not args.no_collapse_conv_affine:
-        cca = collapse_conv_affine_chain(gr)
-        print("collapse-conv-affine: collapsed %d Conv -> per-channel affine chains into one Conv" % len(cca))
-    if not args.no_fold_conv_mul:
-        late_mul = fold_conv_mul(gr)
-        print("fold-conv-mul (late): folded %d Mul nodes" % len(late_mul))
-    if not args.no_fold_affine_through_relu:
-        print("fold-affine-through-relu: rewrote %d sites" % len(fold_affine_through_relu(gr)))
-    late_add = [] if args.no_fold_conv_add else fold_conv_add(gr)
-    print("fold-conv-add (late): folded %d Add nodes" % len(late_add))
-    if not args.no_subgraph_clean:
-        sc, sk = _subgraph_clean(gr.nodes)
-        print("subgraph-clean: %d body Constants -> initializers, %d no-op body Casts removed" % (sc, sk))
-    if args.fold_list:
-        with open(args.fold_list, "w") as f:
-            f.write("".join("%s\t%s\n" % (k, x) for k, names in (("std", sf_std + std_folded), ("ln", ln_folded)) for x in names))
-    if not args.no_drop_identity_split:
-        print("drop-identity-split: removed %d single-output Split nodes" % drop_identity_split(gr))
-    if not args.no_transpose_to_reshape:
-        # second run: the static gathers and constant folds above make more Transpose inputs static (batch 9 idx 31:
-        # 5 layout Transposes with a size-1 channel were left behind)
-        print("transpose-to-reshape (late): rewrote %d sites" % len(transpose_to_reshape(gr)))
-    if not args.no_unique_node_names:
-        ren = unique_node_names(gr.nodes)
-        if ren:
-            print("unique-node-names: renamed %d duplicate node names" % ren)
-    print("matmul-to-conv: %d MatMul nodes rewritten to Transpose -> Conv -> Transpose" % mm2conv_sites)
-    if not args.no_dedup_initializers:
-        _dst = collections.Counter()
-        initdedup(gr, _dst, skip_dead=True)
-        print("dedup-initializers: %s" % dict(_dst))
-    finalize(gr)
-    print("nodes: %d -> %d" % (before, len(gr.g.node)))
-    ops = collections.Counter(n.op_type for n in gr.g.node)
-    _res = _const_residue(gr.g)
-    _rh = collections.Counter(n.op_type for n in _res)
-    print("const-residue: %d %s" % (len(_res), dict(_rh.most_common(8))))
-    print("identity: mul-one %d, reducesum-unsqueeze %d" % _identity_pass(gr))
+def _run_late_passes(gr, args, before, sf_std, std_folded, ln_folded):
+    st = {"before": before, "sf_std": sf_std, "std_folded": std_folded, "ln_folded": ln_folded}
+    _dispatch_stage(_L, gr, args, st)
 
 
 def _save_and_check(gr, args, lazy):
@@ -7266,12 +7374,15 @@ def _save_and_check(gr, args, lazy):
         else:
             print("constelim: onnx.checker passed")
     print("wrote", args.dst)
+    _cev2_cleanup_subs()
+    if args.debug_log:
+        _write_debug_log(args.debug_log)
 
 
 
 _PASS_ROWS = {}
 _PASS_WRAP_NAMES = ("castelim_pass", "drop_noop_casts", "fold_batchnorm", "drop_feature_casts",
-                    "fold_attn_mask", "matmul_to_conv", "transpose_through_unary", "concat_through_unsqueeze",
+                    "fold_attn_mask", "transpose_through_unary", "concat_through_unsqueeze",
                     "broadcast_concat", "affine_before_transpose", "project_points_direct",
                     "rescale_projection_gemms", "drop_identity", "expand_to_matmul", "split_osa_concat",
                     "cse_layout", "cse_generic", "eliminate_nops", "eliminate_dead", "eliminate_dropout",
@@ -7337,12 +7448,18 @@ def _print_summary(args, before, after):
 
 def main():
     args = _parse_args()
+    if args.list_passes or args.list_passes_json:
+        _print_registry(args.list_passes_json)
+        return 0
+    if args.src is None:
+        sys.stderr.write("onnx_lean: error: the following arguments are required: src (unless --list-passes is given)\n")
+        return 2
     _normalize_args(args)
     _install_pass_counters()
     gr, lazy, before = _load_graph(args)
-    mm2conv_sites = _run_early_passes(gr, args)
+    _run_early_passes(gr, args)
     sf_std, std_folded, ln_folded = _run_fold_passes(gr, args)
-    _run_late_passes(gr, args, before, mm2conv_sites, sf_std, std_folded, ln_folded)
+    _run_late_passes(gr, args, before, sf_std, std_folded, ln_folded)
     rc = _save_and_check(gr, args, lazy)
     _print_summary(args, before, len(gr.g.node))
     return rc

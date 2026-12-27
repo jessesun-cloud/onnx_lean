@@ -1,15 +1,20 @@
 # onnx_lean
 
-A semantics-preserving ONNX graph rewriter that prepares neural-network
-models for restricted / safety-certified TensorRT builds.
+A semantics-preserving ONNX graph optimiser. Its purpose is speed:
+it rewrites exported models into smaller, fully static graphs that
+inference engines execute faster — without changing the model's
+numerics.
 
-Safety-scoped TensorRT catalogues cannot consume dynamic `Shape` subgraphs
-and several other constructs that standard exporters emit. `onnx_lean`
-rewrites a model into an equivalent graph that stays inside the restricted
-catalogue: every `Shape` node is folded away, dynamic shape arithmetic is
-resolved statically wherever the graph determines it, and a suite of
-exact rewrite passes removes the redundancy that exporters leave behind —
-without changing the model's numerics.
+Exporters leave behind dynamic `Shape` subgraphs, shape arithmetic,
+cast round-trips and other redundancy. `onnx_lean` folds every `Shape`
+node away, resolves dynamic shape arithmetic statically wherever the
+graph determines it, and applies a suite of exact rewrite passes that
+remove what the exporter left behind — the output computes the same
+function with a smaller, fully static graph.
+
+![A typical exporter subgraph before and after onnx_lean: cast round-trips, a
+standalone BatchNorm, a transpose pair and a dynamic shape chain are rewritten
+away, 12 nodes to 4](before_after.svg)
 
 ## Highlights
 
@@ -19,12 +24,12 @@ without changing the model's numerics.
 - **Constant evaluation engine** — a sandboxed partial evaluator folds
   constant subgraphs (including inside plugin-free regions), with region
   reporting so every fold is attributable.
-- **~50 exact rewrite passes**, among them:
+- **82 registered pass entries (71 distinct passes) in three stages**
+  (early / fold / late), exact rewrites, among them:
   - BatchNorm folding (static and training-mode), Conv affine collapsing,
     affine folding through ReLU
   - constant folding with a fixpoint dedup loop
-  - MatMul+Add → Gemm, Expand → MatMul, MatMul → Conv rewrites,
-    parallel-MatMul merging
+  - MatMul+Add → Gemm, Expand → MatMul, parallel-MatMul merging
   - transpose / reshape / unsqueeze / slice chain collapsing
   - cast round-trip and layout-chain elimination, CSE, dead-node removal
   - initializer deduplication and external-data (lazy) handling for
@@ -38,7 +43,7 @@ without changing the model's numerics.
 ## Measured comparison
 
 Node counts on 60 models from the ONNX Model Zoo (validated set), each
-tool run with its standard settings: onnx_lean 0.1.3 (this tool, default flags),
+tool run with its standard settings: onnx_lean 0.1.4 (this tool, default flags),
 [onnxsim](https://github.com/daquexian/onnx-simplifier) 0.4.36, [onnxslim](https://github.com/inisis/OnnxSlim) 0.1.99, [Polygraphy](https://github.com/NVIDIA/TensorRT/tree/main/tools/Polygraphy/polygraphy) 0.53.6
 (`surgeon sanitize --fold-constants`). Equivalence of every output was
 checked with ONNX Runtime on one shared random feed per model; all
@@ -48,6 +53,9 @@ by ONNX Runtime at all, for every tool alike; for 13 further models (the
 BERT / GPT-2 / T5 / BiDAF text models) the synthetic bench feed cannot
 execute the source, again for every tool alike — those rows compare node
 counts only.
+
+![Node counts per model: source (grey) vs onnx_lean (green), onnxsim as a
+blue dot](bench_nodes.svg)
 
 | Model | Source | onnx_lean | [onnxsim](https://github.com/daquexian/onnx-simplifier) | [onnxslim](https://github.com/inisis/OnnxSlim) | [Polygraphy](https://github.com/NVIDIA/TensorRT/tree/main/tools/Polygraphy/polygraphy) |
 |---|---:|---:|---:|---:|---:|
@@ -155,18 +163,27 @@ python3 onnx_lean.py in.onnx [out.onnx] [options]
 The output path is optional: by default the result is written next to
 the input, with `.lean` inserted before the extension. Every run ends
 with a per-pass summary table (nodes in / out / delta per pass). All
-rewrite passes are on by default; each can be switched off individually:
+rewrite passes are on by default; they can be switched off by category:
 
 | Option | Effect |
 |---|---|
-| `--no-const-eval` | disable the constant-evaluation engine |
-| `--no-shape-algebra` | disable the symbolic shape-algebra evaluator |
-| `--no-constelim` | skip the constant-residue check/elimination |
-| `--no-castelim` | skip cast elimination |
-| `--disable NAME[,NAME...]` | disable the named pass(es) |
-| `--site-list FILE` | write the list of rewrite sites that fired |
-| `--fold-list FILE` | write the list of folds performed |
+| `--no-<category>` | disable every pass in that category (20 categories, listed below) |
+| `--only CAT[,CAT...]` | enable only the listed categories; all others are off |
+| `--disable all` | disable all 20 categories |
+| `--list-passes` | print the pass registry (add `--json` for machine-readable output) |
+| `--debug-log FILE` | opt-in debug log (regions, rewrite sites and folds); nothing is written by default |
 | `--force-lazy-extdata` | keep large tensors as external data |
+
+The 20 categories, in registry order: `castelim`, `fold-batchnorm`,
+`fold-attn-mask`, `collapse-transposes`, `broadcast-concat`,
+`collapse-layout-chains`, `project-points-direct`, `drop-identity`,
+`merge-parallel-matmul`, `cse-before-merge`, `arith-identities`,
+`fold-softmax-consumer`, `fold-shape-reshape`, `constelim`,
+`merge-slices`, `fold-conv-mul`, `collapse-reshapes`, `shape-algebra`,
+`safety-rewrites`, `const-eval`.
+
+The pass registry is the single source of truth for the pass list: the
+same table drives `--list-passes`, the category switches and this README.
 
 ## Requirements
 
@@ -189,7 +206,7 @@ python3 bench.py            # ~12 GB of models; results in bench_work/results.js
 ```
 
 Node counts and ORT diffs are deterministic; wall times are reported but are
-not part of the comparison. The table was measured with onnx_lean 0.1.3 at
+not part of the comparison. The table was measured with onnx_lean 0.1.4 at
 its default settings; the constant-evaluation engine and the shape
 algebra are on by default.
 
