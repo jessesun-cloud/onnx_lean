@@ -39,6 +39,11 @@ away, 12 nodes to 4](before_after.svg)
   of being rejected.
 - **Byte-stable output** — the rewriter is deterministic; identical input
   produces identical output bytes, which makes regressions diffable.
+- **Contract-preserving output (0.1.5)** — graph output names are
+  restored exactly as exported (the external contract includes the
+  names), inferred shapes are written into the output as `value_info`,
+  and every run closes with a cost summary: recursive node counts and
+  static FLOPs before → after, with coverage reported.
 
 ## Measured comparison
 

@@ -104,8 +104,9 @@ from onnx_shape import (
     _symbolic_shapes, _with_time_limit, attr)
 from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
+from onnx_shape import infer_shapes as _write_shapes
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
@@ -172,6 +173,7 @@ class Graph:
         self.rangefold_skips = collections.Counter()
         self.b3a = False            # --constelim: reference-evaluator fallback for the two named fold-decline classes
         self.g = model.graph
+        self.orig_outputs = [o.name for o in self.g.output]
         self.nodes = list(self.g.node)
         self.init = {i.name: i for i in self.g.initializer}
         self.vi = {v.name: v for v in list(self.g.value_info) + list(self.g.input) + list(self.g.output)}
@@ -5522,6 +5524,55 @@ def drop_identity_split(gr):
     return removed
 
 
+def _restore_output_names(gr):
+    """0.1.5: the graph's external contract includes its output NAMES.
+    A pass that bypasses an alias node feeding a graph output rewires
+    the output to the producer tensor, and the saved output then
+    carries the producer's name (bertsquad-10: declared 'unique_ids:0'
+    came out as 'unique_ids_raw_output___9:0'; values exact, name
+    changed). Restore each output's original (load-time) name
+    positionally: rename the producer tensor back when the original
+    name is free and the tensor is not read inside a subgraph and is
+    not a graph input; otherwise bridge with an Identity carrying the
+    original name. Returns the number of outputs restored."""
+    orig = getattr(gr, "orig_outputs", None)
+    if not orig or len(orig) != len(gr.g.output):
+        return 0
+    restored = 0
+    for vi, want in zip(list(gr.g.output), orig):
+        cur = vi.name
+        if cur == want:
+            continue
+        taken = ({o for n in gr.nodes for o in n.output}
+                 | {i for n in gr.nodes for i in n.input}
+                 | set(gr.init) | {v.name for v in gr.g.value_info}
+                 | {i.name for i in gr.g.input})
+        prod = gr.prod.get(cur)
+        if (want not in taken and cur not in subgraph_refs(gr)
+                and cur not in gr.graph_inputs
+                and (prod is not None or cur in gr.init)):
+            if prod is not None:
+                prod.output[list(prod.output).index(cur)] = want
+            else:
+                gr.init[cur].name = want
+                gr.init[want] = gr.init.pop(cur)
+            for c in gr.cons.get(cur, []):
+                for i, inp in enumerate(c.input):
+                    if inp == cur:
+                        c.input[i] = want
+            for v in list(gr.g.value_info) + list(gr.g.input):
+                if v.name == cur:
+                    v.name = want
+        else:
+            gr.nodes.append(helper.make_node(
+                "Identity", [cur], [want],
+                name="restore_output_name_%d" % restored))
+        vi.name = want
+        restored += 1
+        gr.reindex()
+    return restored
+
+
 def finalize(gr):
     dropped = _drop_dangling_legacy_inputs(gr)
     if dropped:
@@ -5529,6 +5580,9 @@ def finalize(gr):
     wrapped = _materialize_const_outputs(gr)
     if wrapped:
         print("const-outputs: %d graph outputs folded to initializers, kept as Identity nodes" % wrapped)
+    restored = _restore_output_names(gr)
+    if restored:
+        print("output names restored: %d" % restored)
     _topo_sort(gr)
     produced = set(gr.graph_inputs) | set(gr.init)
     for n in gr.nodes:
@@ -6842,6 +6896,7 @@ def _load_graph(args):
         while gr.sidecar_name in taken:
             k += 1
             gr.sidecar_name = "%s.extdata%d" % (os.path.basename(args.dst), k)
+    gr.cost_in = _cost_census(model)
     before = len(gr.nodes)
     return gr, lazy, before
 
@@ -7354,6 +7409,51 @@ def _save_and_check(gr, args, lazy):
     if args.shape_algebra:
         print("sa-probe: materialised %d Reshape targets" % _sa_probe_pass(gr))
         model = gr.model
+    # Save the shapes lean inferred into the output as value_info
+    # (owner ruling 2026-12-27): downstream tools (the FLOPs census,
+    # the safety checker, viewers) otherwise have to re-derive them,
+    # and onnx.shape_inference cannot always propagate through a
+    # rewritten graph. The writer is onnx_shape.infer_shapes, the same
+    # one the standalone tool uses. Its entries carry an elem_type
+    # only where the tensor was already declared; lean graphs declare
+    # no intermediate types, so the types are merged in from an
+    # onnx.shape_inference pass (its types are reliable even where
+    # its shapes do not propagate) and any entry still UNDEFINED is
+    # dropped -- ORT refuses a model whose value_info carries
+    # type 0 (drill lean015drill-006). Additive only: on any failure
+    # the un-annotated model is saved instead.
+    try:
+        annotated = _write_shapes(
+            model, os.path.dirname(os.path.abspath(args.src)))
+        if annotated.graph.value_info:
+            types = {t.name: t.data_type for t in model.graph.initializer}
+            try:
+                inf = onnx.shape_inference.infer_shapes(model)
+                for coll in (inf.graph.value_info, inf.graph.input,
+                             inf.graph.output):
+                    for v in coll:
+                        et = v.type.tensor_type.elem_type
+                        if et:
+                            types[v.name] = et
+            except Exception:
+                pass
+            kept = []
+            for v in annotated.graph.value_info:
+                if not v.type.tensor_type.elem_type:
+                    et = types.get(v.name, 0)
+                    if et:
+                        v.type.tensor_type.elem_type = et
+                if v.type.tensor_type.elem_type:
+                    kept.append(v)
+            del annotated.graph.value_info[:]
+            annotated.graph.value_info.extend(kept)
+        n_vi = len(annotated.graph.value_info)
+        if n_vi:
+            model = annotated
+            gr.model = annotated
+            print("output shapes written: %d value_info entries" % n_vi)
+    except Exception:
+        pass
     if lazy:
         save_lazy(gr, args.dst)
     else:
@@ -7437,7 +7537,182 @@ def _file_total(path):
         total += os.path.getsize(extra)
     return total
 
-def _print_summary(args, before, after):
+# ==== 0.1.5 cost census: static FLOPs + recursive node counts for the
+# closing summary (owner ruling 2026-12-27, replacing the cancelled
+# bottleneck analysis). Counting rules, fixed and cited by the paper:
+# 1 MAC = 2 FLOPs; Conv/ConvTranspose/Gemm/MatMul by the standard
+# formulas over resolved shapes; pooling = kernel window per output
+# element; elementwise/binary/activation = 1 per output element
+# (Softmax, BatchNormalization, PRelu = 2); reductions = 1 per input
+# element; data-movement ops = 0 and count as covered. An op whose
+# shape is not resolved is UNKNOWN: excluded from the FLOPs total and
+# surfaced through the coverage line, never guessed. Subgraph nodes
+# are counted once (static census; same convention as the recursive
+# node count in bench.py). Both sides are measured with the same
+# instrument (onnx.shape_inference, falling back to the graph's own
+# value_info where inference fails). The out side is censused on the
+# saved output file (see main()): the in-memory model's initializers
+# may lack dims until materialization, which starves inference.
+_COST_ZERO = frozenset({
+    "Reshape", "Transpose", "Concat", "Slice", "Gather", "GatherElements",
+    "GatherND", "Unsqueeze", "Squeeze", "Flatten", "Expand", "Tile", "Pad",
+    "Cast", "Identity", "Shape", "Constant", "ConstantOfShape", "Split",
+    "Dropout", "EyeLike", "Where"})
+_COST_BIN = frozenset({
+    "Add", "Sub", "Mul", "Div", "Pow", "Max", "Min", "And", "Or", "Xor",
+    "Equal", "Greater", "Less", "GreaterOrEqual", "LessOrEqual"})
+_COST_UNARY = frozenset({
+    "Relu", "LeakyRelu", "Elu", "Selu", "Sigmoid", "Tanh", "HardSigmoid",
+    "HardSwish", "Exp", "Log", "Sqrt", "Abs", "Neg", "Ceil", "Floor",
+    "Round", "Sign", "Clip", "Softplus", "Mish", "Gelu", "Erf", "Sin",
+    "Cos", "Reciprocal", "QuantizeLinear", "DequantizeLinear",
+    "DynamicQuantizeLinear", "Resize"})
+
+
+def _vi_dims(vi):
+    t = vi.type.tensor_type
+    if not t.HasField("shape"):
+        return None
+    out = []
+    for d in t.shape.dim:
+        if d.HasField("dim_value"):
+            out.append(d.dim_value)
+        elif d.HasField("dim_param") and d.dim_param:
+            out.append(1)  # symbolic dim counts as 1 (per-sample FLOPs)
+        else:
+            out.append(None)
+    return out
+
+
+def _graph_dims(g):
+    dims = {}
+    for v in list(g.value_info) + list(g.input) + list(g.output):
+        d = _vi_dims(v)
+        if d is not None:
+            dims[v.name] = d
+    for t in g.initializer:
+        dims[t.name] = list(t.dims)
+    return dims
+
+
+def _elems(dims):
+    if dims is None:
+        return None
+    n = 1
+    for d in dims:
+        if d is None:
+            return None
+        n *= d
+    return n
+
+
+def _node_flops(n, dims, attrs):
+    """Static FLOPs for one node, or None when not countable."""
+    op = n.op_type
+    if op in _COST_ZERO:
+        return 0
+    out = dims.get(n.output[0]) if n.output else None
+    oe = _elems(out)
+    if op in ("Conv", "QLinearConv"):
+        w = dims.get(n.input[1]) if len(n.input) > 1 else None
+        if oe is None or w is None or len(w) < 4:
+            return None
+        return 2 * oe * w[1] * w[2] * w[3]
+    if op == "ConvTranspose":
+        w = dims.get(n.input[1]) if len(n.input) > 1 else None
+        ie = _elems(dims.get(n.input[0])) if n.input else None
+        if ie is None or w is None or len(w) < 4:
+            return None
+        return 2 * ie * w[1] * w[2] * w[3]
+    if op == "Gemm":
+        a = dims.get(n.input[0]) if len(n.input) > 0 else None
+        b = dims.get(n.input[1]) if len(n.input) > 1 else None
+        if a is None or b is None or len(a) not in (2, 3) or len(b) != 2:
+            return None
+        if None in a or None in b:
+            return None
+        m = a[-1] if attrs.get("transA", 0) else a[-2]
+        k = a[-2] if attrs.get("transA", 0) else a[-1]
+        nn = b[-2] if attrs.get("transB", 0) else b[-1]
+        batch = a[0] if len(a) == 3 else 1
+        return 2 * batch * m * nn * k
+    if op == "MatMul":
+        a = dims.get(n.input[0]) if len(n.input) > 0 else None
+        b = dims.get(n.input[1]) if len(n.input) > 1 else None
+        if oe is None or a is None or b is None or len(a) < 2 or len(b) < 2:
+            return None
+        k = a[-1] if a[-1] is not None else b[-2]
+        if k is None:
+            return None
+        return 2 * oe * k
+    if op in ("MaxPool", "AveragePool", "GlobalMaxPool", "GlobalAveragePool"):
+        if oe is None:
+            return None
+        ks = attrs.get("kernel_shape")
+        if ks:
+            win = 1
+            for v in ks:
+                win *= v
+        else:
+            ind = dims.get(n.input[0]) if n.input else None
+            if ind is None or len(ind) < 4 or None in ind[2:]:
+                return None
+            win = 1
+            for v in ind[2:]:
+                win *= v
+        return oe * win
+    if op in ("Softmax", "LogSoftmax", "BatchNormalization", "PRelu"):
+        return None if oe is None else 2 * oe
+    if op in _COST_BIN or op in _COST_UNARY:
+        return None if oe is None else oe
+    if op.startswith("Reduce"):
+        ie = _elems(dims.get(n.input[0])) if n.input else None
+        return ie
+    return None
+
+
+def _census_graph(g, dims, acc):
+    for n in g.node:
+        acc["nodes"] += 1
+        attrs = {}
+        subs = []
+        for a in n.attribute:
+            if a.HasField("g"):
+                subs.append(a.g)
+            elif a.graphs:
+                subs.extend(list(a.graphs))
+            elif a.HasField("t"):
+                continue
+            else:
+                try:
+                    attrs[a.name] = helper.get_attribute_value(a)
+                except Exception:
+                    pass
+        f = _node_flops(n, dims, attrs)
+        if f is None:
+            acc["unknown"][n.op_type] += 1
+        else:
+            acc["flops"] += f
+            acc["covered"] += 1
+        for sg in subs:
+            sd = dict(dims)
+            sd.update(_graph_dims(sg))
+            _census_graph(sg, sd, acc)
+
+
+def _cost_census(model):
+    try:
+        import onnx.shape_inference
+        m = onnx.shape_inference.infer_shapes(model)
+    except Exception:
+        m = model
+    acc = {"nodes": 0, "flops": 0, "covered": 0,
+           "unknown": collections.Counter()}
+    _census_graph(m.graph, _graph_dims(m.graph), acc)
+    return acc
+
+
+def _print_summary(args, before, after, cost_in=None, cost_out=None):
     print("== lean summary ==")
     print("%-28s %10s %10s %8s %6s" % ("pass", "nodes_in", "nodes_out", "delta", "calls"))
     for name, (n_in, n_out, calls) in _PASS_ROWS.items():
@@ -7445,6 +7720,20 @@ def _print_summary(args, before, after):
     print("%-28s %10d %10d %+8d" % ("TOTAL", before, after, after - before))
     print("input : %s (%s)" % (args.src, _fmt_bytes(_file_total(args.src))))
     print("output: %s (%s)" % (args.dst, _fmt_bytes(_file_total(args.dst))))
+    if cost_in and cost_out:
+        def _pct(a, b):
+            return ("%+.1f%%" % ((b - a) * 100.0 / a)) if a else "n/a"
+        print("== cost (recursive, static; symbolic dims count as 1) ==")
+        print("nodes: %d -> %d (%s)" % (cost_in["nodes"], cost_out["nodes"],
+                                        _pct(cost_in["nodes"], cost_out["nodes"])))
+        print("flops: %.4g GFLOP -> %.4g GFLOP (%s)" % (
+            cost_in["flops"] / 1e9, cost_out["flops"] / 1e9,
+            _pct(cost_in["flops"], cost_out["flops"])))
+        ci = cost_in["covered"] * 100.0 / max(1, cost_in["nodes"])
+        co = cost_out["covered"] * 100.0 / max(1, cost_out["nodes"])
+        unk = ", ".join("%s x%d" % kv for kv in cost_out["unknown"].most_common(4))
+        print("flops coverage: in %.1f%% / out %.1f%% of nodes%s" % (
+            ci, co, ("; unknown (out): " + unk) if unk else ""))
 
 def main():
     args = _parse_args()
@@ -7461,7 +7750,18 @@ def main():
     sf_std, std_folded, ln_folded = _run_fold_passes(gr, args)
     _run_late_passes(gr, args, before, sf_std, std_folded, ln_folded)
     rc = _save_and_check(gr, args, lazy)
-    _print_summary(args, before, len(gr.g.node))
+    # The out-side cost census runs on the saved output file, not the
+    # in-memory model: in memory, initializers may not carry their dims
+    # until materialization, so shape inference cannot propagate and
+    # the census would under-report (measured on resnet50-v2-7:
+    # 3/141 node outputs resolvable in memory vs 140 value_info after
+    # reload). The shipped artifact is the thing being measured.
+    try:
+        out_model = onnx.load(args.dst)
+    except Exception:
+        out_model = gr.model
+    _print_summary(args, before, len(gr.g.node),
+                   getattr(gr, "cost_in", None), _cost_census(out_model))
     return rc
 
 
