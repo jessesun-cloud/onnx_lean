@@ -106,7 +106,7 @@ from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
 from onnx_shape import infer_shapes as _write_shapes
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
@@ -770,7 +770,7 @@ def materialize_auto_pad(gr, st):
                     local[v.name] = [d.dim_value if d.HasField("dim_value") else None for d in tt.shape.dim]
             for t in g.initializer:
                 local[t.name] = list(t.dims)
-        for n in g.node:
+        for n in (gr.nodes if main else g.node):
             for a in n.attribute:
                 if a.type == onnx.AttributeProto.GRAPH:
                     walk(a.g, False)
