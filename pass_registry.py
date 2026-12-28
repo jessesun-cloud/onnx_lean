@@ -1,4 +1,4 @@
-# PASS_REGISTRY for onnx_lean 0.1.4 (built from onnx_lean.py 0.1.3, md5 e6eeeb0514d66513980cc33b1b4e15e3)
+# PASS_REGISTRY for onnx_lean 0.1.6 (built from onnx_lean.py 0.1.3, md5 e6eeeb0514d66513980cc33b1b4e15e3)
 # One row per call site, in source execution order. Table only; dispatch not rewired.
 
 _E, _F, _L = "early", "fold", "late"
@@ -118,6 +118,8 @@ PASS_REGISTRY = [
     _r(51, _F, "upsample_to_resize", "upsample-resize", "safety-rewrites", _T, "not args.no_safety_rewrites",
        "src L7139"),
     _r(52, _F, "pow_to_square", "pow-square", "safety-rewrites", _T, "not args.no_safety_rewrites", "src L7140"),
+    _r(84, _F, "materialize_auto_pad", "materialize-auto-pad", "safety-rewrites", _T, "always",
+       "0.1.6 new pass; placed after row 52 (pow_to_square) in execution order; category switch only (no CLI flag)"),
     _r(53, _F, "fold_training_batchnorm", "fold-training-batchnorm", "fold-batchnorm", _T,
        "not args.no_fold_training_batchnorm", "src L7142"),
     _r(54, _F, "fold_constants", "constant-fold", "const-eval", _T, "always",

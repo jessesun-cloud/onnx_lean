@@ -106,7 +106,7 @@ from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
 from onnx_shape import infer_shapes as _write_shapes
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
@@ -748,6 +748,100 @@ def pow_to_square(gr):
     if done:
         gr.reindex()
     return done
+
+
+def materialize_auto_pad(gr, st):
+    """Conv / MaxPool with auto_pad SAME_UPPER / SAME_LOWER -> explicit `pads`, auto_pad removed (main graph and every
+    subgraph body). Per spatial axis: out = ceil(in / stride), total = max(0, (out - 1) * stride + (kernel - 1) *
+    dilation + 1 - in); SAME_UPPER puts total // 2 at the begin side, SAME_LOWER the remainder. Skipped (counted in st)
+    when pads already exists, when kernel_shape is neither an attribute nor (Conv) derivable from an initializer
+    weight, or when an input spatial dim is not statically known. Input dims: merged shape map for the main graph;
+    declared body input / value_info / initializer dims for subgraphs. Returns the number of rewritten nodes."""
+    sym = None
+    done = 0
+
+    def walk(g, main):
+        nonlocal sym, done
+        local = {}
+        if not main:
+            for v in list(g.input) + list(g.value_info):
+                tt = v.type.tensor_type
+                if tt.HasField("shape"):
+                    local[v.name] = [d.dim_value if d.HasField("dim_value") else None for d in tt.shape.dim]
+            for t in g.initializer:
+                local[t.name] = list(t.dims)
+        for n in g.node:
+            for a in n.attribute:
+                if a.type == onnx.AttributeProto.GRAPH:
+                    walk(a.g, False)
+                elif a.type == onnx.AttributeProto.GRAPHS:
+                    for sub in a.graphs:
+                        walk(sub, False)
+            if n.op_type not in ("Conv", "MaxPool") or n.domain not in ("", "ai.onnx"):
+                continue
+            ap = attr(n, "auto_pad")
+            ap = ap.decode() if isinstance(ap, bytes) else ap
+            if ap not in ("SAME_UPPER", "SAME_LOWER"):
+                continue
+            if any(a.name == "pads" for a in n.attribute):
+                st["auto_pad skipped (pads attribute already present)"] += 1
+                continue
+            ks = attr(n, "kernel_shape")
+            if ks is None and n.op_type == "Conv" and len(n.input) > 1:
+                w = gr.init.get(n.input[1]) if main else None
+                if w is not None:
+                    ks = list(w.dims[2:])
+                elif not main and n.input[1] in local:
+                    ks = list(local[n.input[1]][2:])
+            if not ks or any(not isinstance(k, int) or k <= 0 for k in ks):
+                st["auto_pad skipped (kernel_shape unknown)"] += 1
+                continue
+            ks = list(ks)
+            if main:
+                if sym is None:
+                    sym = _merged_shapes(gr)
+                dims = sym.get(n.input[0])
+            else:
+                dims = local.get(n.input[0])
+            k = len(ks)
+            if not dims or len(dims) != k + 2:
+                st["auto_pad skipped (input spatial dims not static)"] += 1
+                continue
+            sp = list(dims[2:])
+            if any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in sp):
+                st["auto_pad skipped (input spatial dims not static)"] += 1
+                continue
+            strides = attr(n, "strides") or [1] * k
+            dil = attr(n, "dilations") or [1] * k
+            strides, dil = list(strides), list(dil)
+            if len(strides) != k or len(dil) != k:
+                st["auto_pad skipped (strides/dilations rank mismatch)"] += 1
+                continue
+            beg, end = [], []
+            for i in range(k):
+                out = -(-sp[i] // strides[i])
+                tot = max(0, (out - 1) * strides[i] + (ks[i] - 1) * dil[i] + 1 - sp[i])
+                if ap == "SAME_UPPER":
+                    b = tot // 2
+                else:
+                    b = tot - tot // 2
+                beg.append(b)
+                end.append(tot - b)
+            keep = [a for a in n.attribute if a.name != "auto_pad"]
+            del n.attribute[:]
+            n.attribute.extend(keep)
+            n.attribute.append(helper.make_attribute("pads", beg + end))
+            st["auto_pad rewritten to explicit pads"] += 1
+            done += 1
+
+    walk(gr.g, True)
+    return done
+
+
+def _x_auto_pad(gr, a, st, row):
+    _st = collections.Counter()
+    n = materialize_auto_pad(gr, _st)
+    print("materialize-auto-pad: rewrote %d nodes %s" % (n, dict(sorted(_st.items()))))
 
 
 def upsample_to_resize(gr):
@@ -1804,18 +1898,52 @@ def _chase(canon, x):
     return x
 
 
+def _qdq_consumer_names(gr):
+    """Names of every tensor read by at least one FOLD_DENY (Q/DQ-family) node, in the main graph and recursively in
+    all subgraph bodies."""
+    names = set()
+
+    def scan(nodes):
+        for n in nodes:
+            if n.op_type in FOLD_DENY:
+                names.update(n.input)
+            for a in n.attribute:
+                if a.type == onnx.AttributeProto.GRAPH:
+                    scan(a.g.node)
+                elif a.type == onnx.AttributeProto.GRAPHS:
+                    for sub in a.graphs:
+                        scan(sub.node)
+
+    scan(gr.nodes)
+    return names
+
+
+def _qdq_small_init_names(gr):
+    """Initializer names that are consumed by at least one FOLD_DENY (Q/DQ-family) node and are <= B2X_QDQ_EXEMPT_BYTES
+    logical bytes. Single home of the exemption predicate shared by _cse and initdedup. Size here is
+    gr.tensor_bytes(t) (what _cse uses); initdedup applies the same threshold itself with _b2x_nbytes, which can
+    also size an unread external tensor without loading it (gr.tensor_bytes may differ for those)."""
+    consumed = _qdq_consumer_names(gr)
+    return {t.name for t in gr.g.initializer
+            if t.name in consumed and gr.tensor_bytes(t) <= B2X_QDQ_EXEMPT_BYTES}
+
+
 def _cse(gr, ops):
     """One in-order pass of content-addressed CSE over the op types in ops: key = (op_type, domain, input names,
     sorted serialized attributes), first occurrence in node order is kept, consumers of duplicates are rewired. Tensor
     operands must be the same tensor or initializers with identical content (initializers under 1 MiB are deduplicated
     by content). Nodes that produce graph outputs, pinned inputs (_pinned) or have several outputs are never
-    merged. Returns Counter(op_type) of removed nodes."""
+    merged. Q/DQ-family small tensors (see _qdq_small_init_names) are excluded from initializer canonicalisation
+    because sharing them slows ORT CPU quantized kernels (measured). Returns Counter(op_type) of removed nodes."""
     sub = subgraph_refs(gr)
+    qdq_exempt = _qdq_small_init_names(gr)
     outputs = {o.name for o in gr.g.output} | _pinned(gr) | sub
     live = {i for n in gr.nodes for i in n.input} | outputs
     canon, init_by_key = {}, {}
     for t in gr.g.initializer:
         if t.name not in live or t.name in sub or gr.tensor_bytes(t) > CSE_MAX_INIT_BYTES:
+            continue
+        if t.name in qdq_exempt:
             continue
         arr = gr.tensor_array(t)
         if arr is None:
@@ -5087,6 +5215,7 @@ def constelim(gr):
 
 
 B2X_MIN_BYTES = 256     # logical bytes; a tensor merges only when STRICTLY larger
+B2X_QDQ_EXEMPT_BYTES = 8192   # Q/DQ-family consumed tensors up to this size are never merged
 _ITEMSIZE = {TP.FLOAT: 4, TP.UINT8: 1, TP.INT8: 1, TP.UINT16: 2, TP.INT16: 2, TP.INT32: 4, TP.INT64: 8, TP.BOOL: 1,
              TP.FLOAT16: 2, TP.DOUBLE: 8, TP.UINT32: 4, TP.UINT64: 8, TP.COMPLEX64: 8, TP.COMPLEX128: 16,
              TP.BFLOAT16: 2, TP.FLOAT8E4M3FN: 1, TP.FLOAT8E4M3FNUZ: 1, TP.FLOAT8E5M2: 1, TP.FLOAT8E5M2FNUZ: 1}
@@ -5158,9 +5287,13 @@ def initdedup(gr, st, skip_dead=False):
     inputs (also never a rewire target), graph outputs, _pinned names, names read in a subgraph,
     names found in a node's string attribute, names that clash with a sparse initializer or a node output. Excluded
     from grouping: duplicate-name initializers, STRING and sub-byte tensors, tensors whose external bytes cannot be
-    read. Subgraph / function initializer lists are out of scope. Single pass; relative order of survivors is kept."""
+    read. Subgraph / function initializer lists are out of scope. Single pass; relative order of survivors is kept.
+    Exempt from grouping (never merged, killed or chosen as survivor): initializers of <= 8192 logical bytes consumed by
+    at least one FOLD_DENY (Q/DQ-family) node -- merging per-layer zero_point/scale vectors makes ORT CPU run the
+    QLinearConv/QLinearMatMul kernels measurably slower (values unchanged; the sharing itself is the cost)."""
     g = gr.g
     inits = list(g.initializer)
+    qdq_consumed = _qdq_consumer_names(gr)
     name_count = collections.Counter(t.name for t in inits)
     node_outs = {o for n in gr.nodes for o in n.output}
     sparse_names = {s.values.name for s in g.sparse_initializer}
@@ -5179,7 +5312,9 @@ def initdedup(gr, st, skip_dead=False):
             st["B2x excluded (name is also a node output)"] += 1
         else:
             nb = _b2x_nbytes(gr, t)
-            if skip_dead and nb is not None and nb > B2X_MIN_BYTES and t.name not in consumed:
+            if nb is not None and nb <= B2X_QDQ_EXEMPT_BYTES and t.name in qdq_consumed:
+                st["B2x exempt (QDQ-family small tensor)"] += 1
+            elif skip_dead and nb is not None and nb > B2X_MIN_BYTES and t.name not in consumed:
                 st["B2x excluded (zero-consumer initializer: dead, pruned by finalize)"] += 1
             elif nb is None or nb > B2X_MIN_BYTES:
                 buckets[(t.data_type, tuple(t.dims))].append((pos, t))
@@ -7193,6 +7328,8 @@ PASS_REGISTRY = [
     _r(52, _F, "pow_to_square", "pow-square", "safety-rewrites", _T, "not args.no_safety_rewrites",
        when=lambda a: not a.no_safety_rewrites,
        run=lambda gr, a, st, row: print("pow-square: rewrote %d Pow(x,2) nodes to Mul(x,x)" % pow_to_square(gr))),
+    _r(84, _F, "materialize_auto_pad", "materialize-auto-pad", "safety-rewrites", _T, "always",
+       run=_x_auto_pad),
     _r(53, _F, "fold_training_batchnorm", "fold-training-batchnorm", "fold-batchnorm", _T,
        "not args.no_fold_training_batchnorm",
        when=lambda a: not a.no_fold_training_batchnorm,
