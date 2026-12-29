@@ -106,7 +106,7 @@ from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
 from onnx_shape import infer_shapes as _write_shapes
 
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
@@ -744,6 +744,96 @@ def pow_to_square(gr):
         mul = helper.make_node("Mul", [n.input[0], n.input[0]], [n.output[0]], name=(n.name or n.output[0]) + "_sq")
         gr.nodes.insert(gr.nodes.index(n), mul)
         gr.nodes.remove(n)
+        done += 1
+    if done:
+        gr.reindex()
+    return done
+
+
+def pow_const_int(gr):
+    """Pow(x, n) -> a Mul chain when the exponent is a constant integer held in a one-element tensor, generalising
+    pow_to_square (which takes n == 2 earlier in the same run, so this pass normally sees the other exponents).
+    n == 1 drops the node (an Identity keeps the output name when it is a graph output or is read inside a
+    subgraph); n == 0 replaces the output by a ones initializer of x's dtype when x's shape is fully static
+    (IEEE: pow(x, 0) == 1 for every x, NaN and inf included); n >= 2 uses a binary square-and-multiply chain --
+    one squaring per exponent bit plus one Mul per set bit -- so each output element is a product of O(log n)
+    rounded factors and the deviation from a libm pow stays in the few-ulp class. Signs are exact: Mul's sign is
+    the xor of the operand signs, so a negative base keeps the parity of n. Negative exponents are left alone:
+    their emission needs a reciprocal, a Div-class op this fold family exists to remove. Non-integer or
+    multi-element exponents are left alone. Returns the number of rewritten nodes."""
+    done = 0
+    graph_outs = {o.name for o in gr.g.output}
+    sub_refs = None
+    for n in list(gr.nodes):
+        if n.op_type != "Pow" or n.domain not in ("", "ai.onnx") or len(n.input) != 2 or len(n.output) != 1:
+            continue
+        e = gr.value(n.input[1])
+        if e is None or np.size(e) != 1:
+            continue
+        v = float(np.asarray(e).reshape(-1)[0])
+        if not np.isfinite(v) or v != int(v):
+            continue
+        k = int(v)
+        if k < 0 or k.bit_length() > 128:
+            continue
+        x, out = n.input[0], n.output[0]
+        base = n.name or out
+        if k == 0:
+            dims = _merged_shapes(gr).get(x)
+            if not dims or any(type(d) is not int or d <= 0 for d in dims):
+                continue
+            dt = None
+            xv = gr.value(x)
+            if xv is not None:
+                dt = xv.dtype
+            else:
+                for t in (x, out):
+                    vi = gr.vi.get(t)
+                    if vi is not None and vi.type.tensor_type.elem_type:
+                        dt = helper.tensor_dtype_to_np_dtype(vi.type.tensor_type.elem_type)
+                        break
+            if dt is None or dt.kind not in "fiub":
+                continue
+            gr.add_initializer(out, np.ones(dims, dtype=dt))
+            gr.nodes.remove(n)
+        elif k == 1:
+            if sub_refs is None:
+                sub_refs = subgraph_refs(gr)
+            if out in graph_outs or out in sub_refs:
+                idn = helper.make_node("Identity", [x], [out], name=base + "_pow1")
+                gr.nodes.insert(gr.nodes.index(n), idn)
+            else:
+                gr.replace_uses(out, x)
+            gr.nodes.remove(n)
+        else:
+            used = set(gr.prod) | set(gr.init)
+            used.update(i for nd in gr.nodes for i in nd.input if i)
+            used.update(o for nd in gr.nodes for o in nd.output if o)
+
+            def fresh(tag):
+                nm, j = "%s_%s" % (base, tag), 0
+                while nm in used:
+                    j += 1
+                    nm = "%s_%s%d" % (base, tag, j)
+                used.add(nm)
+                return nm
+
+            bits = bin(k)[2:]
+            acc, chain = x, []
+            last = len(bits) - 1  # steps run 1..last; the op at the last step writes `out`
+            for step in range(1, len(bits)):
+                b = bits[step]
+                nxt = out if (step == last and b == "0") else fresh("sq%d" % step)
+                chain.append(helper.make_node("Mul", [acc, acc], [nxt],
+                                              name="%s_sq%d" % (base, step)))
+                acc = nxt
+                if b == "1":
+                    nxt2 = out if step == last else fresh("acc%d" % step)
+                    chain.append(helper.make_node("Mul", [acc, x], [nxt2],
+                                                  name="%s_acc%d" % (base, step)))
+                    acc = nxt2
+            at = gr.nodes.index(n)
+            gr.nodes[at:at + 1] = chain
         done += 1
     if done:
         gr.reindex()
@@ -7328,6 +7418,9 @@ PASS_REGISTRY = [
     _r(52, _F, "pow_to_square", "pow-square", "safety-rewrites", _T, "not args.no_safety_rewrites",
        when=lambda a: not a.no_safety_rewrites,
        run=lambda gr, a, st, row: print("pow-square: rewrote %d Pow(x,2) nodes to Mul(x,x)" % pow_to_square(gr))),
+    _r(86, _F, "pow_const_int", "pow-const-int", "safety-rewrites", _T, "not args.no_safety_rewrites",
+       when=lambda a: not a.no_safety_rewrites,
+       run=lambda gr, a, st, row: print("pow-const-int: rewrote %d Pow(x,n) nodes to Mul chains" % pow_const_int(gr))),
     _r(84, _F, "materialize_auto_pad", "materialize-auto-pad", "safety-rewrites", _T, "always",
        run=_x_auto_pad),
     _r(53, _F, "fold_training_batchnorm", "fold-training-batchnorm", "fold-batchnorm", _T,
@@ -7630,7 +7723,7 @@ _PASS_WRAP_NAMES = ("castelim_pass", "drop_noop_casts", "fold_batchnorm", "drop_
                     "slices_to_split", "fold_pad_into_conv", "transpose_to_reshape", "collapse_layout_chains",
                     "collapse_unsqueeze_chains", "collapse_reshapes", "collapse_transposes", "fold_conv_mul",
                     "fold_conv_add", "shapefold", "fold_scalar_mul_into_weight", "upsample_to_resize",
-                    "pow_to_square", "fold_training_batchnorm", "fold_constants", "fold_static_if",
+                    "pow_to_square", "pow_const_int", "fold_training_batchnorm", "fold_constants", "fold_static_if",
                     "compose_reshapes", "arith_identities", "fold_static_slice", "fold_conv_bn",
                     "dedup_initializers", "unique_node_names")
 

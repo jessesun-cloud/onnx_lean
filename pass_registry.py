@@ -1,4 +1,5 @@
-# PASS_REGISTRY for onnx_lean 0.1.6 (built from onnx_lean.py 0.1.3, md5 e6eeeb0514d66513980cc33b1b4e15e3)
+# PASS_REGISTRY for onnx_lean 0.1.8 (mirror of the live inlined PASS_REGISTRY in onnx_lean.py 0.1.8;
+# base table built from onnx_lean.py 0.1.3, md5 e6eeeb0514d66513980cc33b1b4e15e3, row 86 added 0.1.8)
 # One row per call site, in source execution order. Table only; dispatch not rewired.
 
 _E, _F, _L = "early", "fold", "late"
@@ -118,6 +119,11 @@ PASS_REGISTRY = [
     _r(51, _F, "upsample_to_resize", "upsample-resize", "safety-rewrites", _T, "not args.no_safety_rewrites",
        "src L7139"),
     _r(52, _F, "pow_to_square", "pow-square", "safety-rewrites", _T, "not args.no_safety_rewrites", "src L7140"),
+    _r(86, _F, "pow_const_int", "pow-const-int", "safety-rewrites", _T, "not args.no_safety_rewrites",
+       "0.1.8 new pass; placed after row 52 (pow_to_square) in execution order; Pow(x, n) with a constant "
+       "one-element integer exponent: n=0 -> ones initializer (fully static shape only), n=1 -> dropped "
+       "(Identity when the output name must persist), n>=2 -> binary square-and-multiply Mul chain; "
+       "negative / non-integer / multi-element exponents left alone"),
     _r(84, _F, "materialize_auto_pad", "materialize-auto-pad", "safety-rewrites", _T, "always",
        "0.1.6 new pass; placed after row 52 (pow_to_square) in execution order; category switch only (no CLI flag)"),
     _r(53, _F, "fold_training_batchnorm", "fold-training-batchnorm", "fold-batchnorm", _T,
@@ -195,9 +201,10 @@ PASS_REGISTRY = [
 
 # ---------------------------------------------------------------------------
 # Summary
-#   rows: 83  (early 48, fold 23, late 12)
-#     = 57 call sites (54 audit + 3 tuple-loop at L7118) + 25 mid-table tuples + 1 ALTERNATION_LOOP structural row
-#   distinct fn: 72 including the ALTERNATION_LOOP structural row (71 real)
+#   rows: 84  (early 48, fold 24, late 12)
+#     = 58 call sites (54 audit + 3 tuple-loop at L7118 + row 86 added in 0.1.8) + 25 mid-table tuples
+#       + 1 ALTERNATION_LOOP structural row
+#   distinct fn: 74 including the ALTERNATION_LOOP structural row (73 real)
 # Call sites whose category could not be classified (category None, kind transform):
 #   qdq_convs (args.qdq_fpn), qdq_tensor (args.qdq_value), reshape_dynamic_dim (args.reshape_dynamic_dim)
 #   -- opt-in passes absent from the proposal section-2 table. All guards themselves were classified.

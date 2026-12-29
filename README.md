@@ -24,7 +24,7 @@ away, 12 nodes to 4](before_after.svg)
 - **Constant evaluation engine** — a sandboxed partial evaluator folds
   constant subgraphs (including inside plugin-free regions), with region
   reporting so every fold is attributable.
-- **82 registered pass entries (71 distinct passes) in three stages**
+- **83 registered pass entries (72 distinct passes) in three stages**
   (early / fold / late), exact rewrites, among them:
   - BatchNorm folding (static and training-mode), Conv affine collapsing,
     affine folding through ReLU
