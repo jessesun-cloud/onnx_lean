@@ -106,7 +106,7 @@ from onnx_shape import (  # module state shared with the core
     INFER_INLINE_BYTES, SSI_SLOW_FAIL, SSI_TIME_LIMIT, _SA_MAX_ELEMS, _SA_STATE, _SA_SYM)
 from onnx_shape import infer_shapes as _write_shapes
 
-__version__ = "0.1.8"
+__version__ = "0.1.9"
 
 
 LAYOUT_OPS = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"}
@@ -969,6 +969,270 @@ def upsample_to_resize(gr):
 
 
 
+def _bn_affine(gr, bn):
+    """Per-channel float64 (k, c) of an inference BatchNormalization y = k * x + c, or None when the
+    parameters are not all constant or the node is not a plain 5-input inference BN."""
+    if bn.domain not in ("", "ai.onnx") or len(bn.input) < 5 or not bn.output:
+        return None
+    if attr(bn, "training_mode") == 1 or any(bn.output[1:]):
+        return None
+    params = [gr.value(i) for i in bn.input[1:5]]
+    if any(p is None for p in params):
+        return None
+    scale, shift, mean, var = (np.asarray(p, dtype=np.float64).reshape(-1) for p in params)
+    if scale.size == 0 or any(v.size != scale.size for v in (shift, mean, var)):
+        return None
+    eps = attr(bn, "epsilon")
+    k = scale / np.sqrt(var + (1e-5 if eps is None else float(eps)))
+    return k, shift - mean * k
+
+
+def _bn_fold_forward(gr, bn, k, c, protected):
+    """Fold an inference BN into EVERY consumer of its output when each consumer is a group-1 Conv
+    with a constant weight: Conv(BN(x)) with BN(x) = k*x + c per input channel is the same Conv with
+    W'[o, i] = W[o, i] * k[i] and b'[o] = b[o] + sum_i W[o, i] * c[i] (summed over the kernel extent),
+    each consumer receiving its own folded initializer copy. The BN is removed only when every
+    consumer absorbs it; otherwise the BN stays and the reason is recorded in gr.stats."""
+    out = bn.output[0]
+    if out in protected:
+        gr.stats["bnfold-multi skipped: BN output is a graph output or read in a subgraph"] += 1
+        return False
+    consumers = list(gr.cons.get(out, []))
+    if not consumers:
+        gr.stats["bnfold-multi skipped: BN output has no consumer"] += 1
+        return False
+    plan, seen = [], set()
+    for conv in consumers:
+        if id(conv) in seen:
+            continue
+        seen.add(id(conv))
+        if conv.op_type != "Conv" or conv.domain not in ("", "ai.onnx") or len(conv.input) < 2 \
+                or conv.input[0] != out:
+            gr.stats["bnfold-multi skipped: consumer %s cannot absorb an affine" % conv.op_type] += 1
+            return False
+        if (attr(conv, "group") or 1) != 1:
+            gr.stats["bnfold-multi skipped: grouped consumer Conv"] += 1
+            return False
+        pads = attr(conv, "pads")
+        auto_pad = attr(conv, "auto_pad")
+        if (pads is not None and any(pads)) or (auto_pad not in (None, "NOTSET", "VALID")):
+            # The Conv zero-pads its input; padded positions would miss the
+            # BN shift (BN(0) = c, not 0), so the forward fold is not exact.
+            gr.stats["bnfold-multi skipped: consumer Conv pads its input (fold not exact)"] += 1
+            return False
+        w = gr.value(conv.input[1])
+        if w is None or w.ndim < 3 or w.shape[1] != k.size or w.dtype not in (np.float16, np.float32, np.float64):
+            gr.stats["bnfold-multi skipped: consumer Conv weight not a usable constant"] += 1
+            return False
+        b = gr.value(conv.input[2]) if len(conv.input) > 2 and conv.input[2] else None
+        if len(conv.input) > 2 and conv.input[2] and b is None:
+            gr.stats["bnfold-multi skipped: consumer Conv bias not constant"] += 1
+            return False
+        plan.append((conv, w, b))
+    for conv, w, b in plan:
+        w64 = w.astype(np.float64)
+        w_new = (w64 * k.reshape(1, -1, *([1] * (w.ndim - 2)))).astype(w.dtype)
+        b_old = b.astype(np.float64) if b is not None else np.zeros(w.shape[0], np.float64)
+        b_new = (b_old + (w64 * c.reshape(1, -1, *([1] * (w.ndim - 2))))
+                 .sum(axis=tuple(range(1, w.ndim)))).astype(w.dtype)
+        base = gr.unique(conv, "_bnfwd_w", "_bnfwd_b")
+        conv.input[1] = gr.add_initializer(base + "_bnfwd_w", w_new)
+        if len(conv.input) > 2:
+            conv.input[2] = gr.add_initializer(base + "_bnfwd_b", b_new)
+        else:
+            conv.input.append(gr.add_initializer(base + "_bnfwd_b", b_new))
+        conv.input[0] = bn.input[0]
+    gr.nodes.remove(bn)
+    gr.stats["bnfold-multi: forward folds"] += 1
+    return True
+
+
+def _fold_out_affine_into_conv(gr, conv, ks, cs):
+    """Rewrite conv so it computes ks * conv(z) + cs per output channel, folding the affine into its
+    constant weight and bias (the classic fold_batchnorm math with mean 0). Returns True on success."""
+    if len(conv.input) < 2:
+        return False
+    w = gr.value(conv.input[1])
+    if w is None or (len(conv.input) > 2 and conv.input[2] and gr.value(conv.input[2]) is None):
+        return False
+    transposed = conv.op_type == "ConvTranspose"
+    if transposed and (attr(conv, "group") or 1) != 1:
+        return False
+    n_out = w.shape[1] if transposed else w.shape[0]
+    if n_out != ks.size:
+        return False
+    b = gr.value(conv.input[2]).astype(np.float64) if len(conv.input) > 2 and conv.input[2] \
+        else np.zeros(n_out, np.float64)
+    if transposed:
+        w_new = (w.astype(np.float64) * ks.reshape(1, -1, *([1] * (w.ndim - 2)))).astype(w.dtype)
+    else:
+        w_new = (w.astype(np.float64) * ks.reshape(-1, *([1] * (w.ndim - 1)))).astype(w.dtype)
+    b_new = (b * ks + cs).astype(w.dtype)
+    base = gr.unique(conv, "_bndist_w", "_bndist_b")
+    conv.input[1] = gr.add_initializer(base + "_bndist_w", w_new)
+    if len(conv.input) > 2:
+        conv.input[2] = gr.add_initializer(base + "_bndist_b", b_new)
+    else:
+        conv.input.append(gr.add_initializer(base + "_bndist_b", b_new))
+    return True
+
+
+def _tensor_channels(gr, t, depth=0, seen=frozenset()):
+    """(channels, rank) of tensor t along the channel axis 1, derived structurally:
+    a Conv / ConvTranspose producer reports its weight shape, a Concat producer sums
+    its branches, shape-preserving producers (pools, elementwise activations, Add)
+    are chased to their input, and anything else falls back to the declared shape
+    (graph inputs carry one even when the graph has no value_info). None when the
+    width cannot be proven — the caller records a skip rather than guess. The chase
+    follows arbitrarily deep carry chains (a DenseNet Concat nests one Concat per
+    block); `seen` breaks producer cycles on malformed graphs."""
+    if depth > 512 or t in seen:
+        return None
+    seen = seen | {t}
+    prod = gr.prod.get(t)
+    if prod is not None:
+        if prod.op_type == "Conv" and len(prod.input) >= 2:
+            w = gr.value(prod.input[1])
+            if w is not None:
+                return int(w.shape[0]), w.ndim
+            return None
+        if prod.op_type == "ConvTranspose" and len(prod.input) >= 2:
+            w = gr.value(prod.input[1])
+            if w is not None:
+                return int(w.shape[1]), w.ndim
+            return None
+        if prod.op_type == "Concat" and (attr(prod, "axis") or 1) == 1:
+            tot, rank = 0, None
+            for b in prod.input:
+                r = _tensor_channels(gr, b, depth + 1, seen)
+                if r is None:
+                    return None
+                tot += r[0]
+                rank = r[1]
+            return tot, rank
+        if prod.op_type in ("MaxPool", "AveragePool", "GlobalAveragePool", "Relu",
+                            "LeakyRelu", "Elu", "Clip", "Identity", "Dropout",
+                            "Sigmoid", "Tanh", "Softplus", "PRelu") and prod.input:
+            return _tensor_channels(gr, prod.input[0], depth + 1, seen)
+        if prod.op_type == "Add" and len(prod.input) == 2:
+            return _tensor_channels(gr, prod.input[0], depth + 1, seen) \
+                or _tensor_channels(gr, prod.input[1], depth + 1, seen)
+    s = gr.shape(t)
+    if s and len(s) >= 2 and s[1]:
+        return int(s[1]), len(s)
+    return None
+
+
+def _bn_distribute_concat(gr, bn, k, c, protected):
+    """Distribute an inference BN over the inputs of its producer Concat (axis 1). An optional
+    single-consumer constant Mul / Add tail behind the BN is first composed into the same per-channel
+    affine (the Caffe BN + Scale form). Each Concat branch then carries its channel slice of the
+    affine: folded into the branch's Conv when that Conv's output feeds only this Concat, else
+    carried by an explicit Mul + Add pair inserted on the branch. The distribution applies only
+    when the Concat output feeds this BN alone: the Concat is then kept, rewired to the carried
+    branches, and renamed to produce the tail's output tensor, and the BN (plus any absorbed tail
+    nodes) is removed. When the Concat output has other consumers (a DenseNet carry), folding a
+    branch would corrupt the tensor those consumers read, and materializing every branch
+    separately is node-negative, so the BN stays. At least one branch must fold into a Conv;
+    otherwise, and on any failed fence, the BN stays and the reason is recorded in gr.stats."""
+    src = bn.input[0]
+    cat = gr.prod.get(src)
+    if cat is None or cat.op_type != "Concat" or cat.domain not in ("", "ai.onnx"):
+        return False
+    if (attr(cat, "axis") or 1) != 1:
+        gr.stats["bnfold-multi skipped: Concat axis is not the channel axis"] += 1
+        return False
+    K, C = k.copy(), c.copy()
+    chain, cur = [], bn.output[0]
+    while True:
+        cons = list(gr.cons.get(cur, []))
+        if len(cons) != 1 or cur in protected:
+            break
+        n = cons[0]
+        if n.op_type not in ("Mul", "Add") or n.domain not in ("", "ai.onnx") \
+                or len(n.input) != 2 or len(n.output) != 1 or n.input[0] == n.input[1]:
+            break
+        other = n.input[1] if n.input[0] == cur else n.input[0]
+        vec = _affine_vec(gr, gr.value(other), n, K.size)
+        if vec is None:
+            break
+        if n.op_type == "Mul":
+            K, C = K * vec, C * vec
+        else:
+            C = C + vec
+        chain.append(n)
+        cur = n.output[0]
+    final = cur
+    branches, pos, rank = [], 0, None
+    for t in cat.input:
+        r = _tensor_channels(gr, t)
+        if r is None:
+            gr.stats["bnfold-multi skipped: Concat branch channels unproven"] += 1
+            return False
+        if rank is None:
+            rank = r[1]
+        elif r[1] != rank:
+            gr.stats["bnfold-multi skipped: Concat branch ranks differ"] += 1
+            return False
+        branches.append((t, pos, r[0]))
+        pos += r[0]
+    if pos != K.size or rank is None or rank < 2:
+        gr.stats["bnfold-multi skipped: Concat branch channels do not add up to the BN width"] += 1
+        return False
+    if list(gr.cons.get(src, [])) != [bn] or src in protected:
+        # The Concat output feeds other consumers besides this BN (the DenseNet
+        # carry into the next block's Concat is the common case). Folding a
+        # branch's slice into its producer Conv would change the tensor those
+        # consumers read while the BN still applies the same affine on this
+        # path, and materializing every branch separately (a new Concat plus
+        # a Mul+Add pair per branch) is node-negative against the BN and its
+        # tail — so the BN stays and the skip is recorded. This fence must run
+        # before the branch loop below: the loop mutates branch Convs, and a
+        # fence that fires after a mutation leaves an orphan fold behind.
+        gr.stats["bnfold-multi skipped: Concat output has other consumers besides the BN"] += 1
+        return False
+    new_inputs, insert_nodes, folded_branches = [], [], 0
+    for t, s0, ct in branches:
+        ks, cs = K[s0:s0 + ct], C[s0:s0 + ct]
+        prod = gr.prod.get(t)
+        if prod is not None and prod.op_type in ("Conv", "ConvTranspose") \
+                and list(gr.cons.get(t, [])) == [cat] and t not in protected \
+                and _fold_out_affine_into_conv(gr, prod, ks, cs):
+            folded_branches += 1
+            new_inputs.append(t)
+            continue
+        dt = np.float32
+        if gr.dtype(t) == "FLOAT16":
+            dt = np.float16
+        elif prod is not None and prod.op_type in ("Conv", "ConvTranspose") \
+                and len(prod.input) >= 2:
+            w = gr.value(prod.input[1])
+            if w is not None and w.dtype == np.float16:
+                dt = np.float16
+        pair_shape = (ct,) + (1,) * (rank - 2)
+        base = gr.unique(cat, "_bndk", "_bndc", "_bndt", "_bndat", "_bndm", "_bnda")
+        kname = gr.add_initializer(base + "_bndk", ks.astype(dt).reshape(pair_shape))
+        cname = gr.add_initializer(base + "_bndc", cs.astype(dt).reshape(pair_shape))
+        insert_nodes.append(helper.make_node("Mul", [t, kname], [base + "_bndt"], name=base + "_bndm"))
+        insert_nodes.append(helper.make_node("Add", [base + "_bndt", cname], [base + "_bndat"],
+                                             name=base + "_bnda"))
+        new_inputs.append(base + "_bndat")
+    if not folded_branches:
+        gr.stats["bnfold-multi skipped: no Concat branch Conv absorbs its slice"] += 1
+        return False
+    idx = gr.nodes.index(cat)
+    for j, n in enumerate(insert_nodes):
+        gr.nodes.insert(idx + j, n)
+    del cat.input[:]
+    cat.input.extend(new_inputs)
+    cat.output[0] = final
+    for n in chain:
+        gr.nodes.remove(n)
+    gr.nodes.remove(bn)
+    gr.stats["bnfold-multi: concat distributions"] += 1
+    return True
+
+
 def fold_batchnorm(gr):
     """Fold inference BatchNormalization into the preceding constant-weight Conv (960x640 export leaves 53 unfolded),
     or into a ConvTranspose with group 1 (its output channel is weight axis 1)."""
@@ -982,6 +1246,17 @@ def fold_batchnorm(gr):
         if (conv is None or conv.op_type not in ("Conv", "ConvTranspose") or len(gr.cons[bn.input[0]]) != 1
                 or any(p is None for p in params)
                 or gr.value(conv.input[1]) is None or (len(conv.input) > 2 and gr.value(conv.input[2]) is None)):
+            aff = _bn_affine(gr, bn)
+            if aff is not None:
+                if conv is not None and conv.op_type == "Concat":
+                    done = _bn_distribute_concat(gr, bn, aff[0], aff[1], protected) \
+                        or _bn_fold_forward(gr, bn, aff[0], aff[1], protected)
+                else:
+                    done = _bn_fold_forward(gr, bn, aff[0], aff[1], protected) \
+                        or _bn_distribute_concat(gr, bn, aff[0], aff[1], protected)
+                if done:
+                    folded += 1
+                    gr.reindex()
             continue
         transposed = conv.op_type == "ConvTranspose"
         if transposed and (attr(conv, "group") or 1) != 1:
